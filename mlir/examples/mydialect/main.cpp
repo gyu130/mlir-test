@@ -18,6 +18,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
@@ -380,37 +382,186 @@ static std::string generateGpuHostSource(const GpuAotOptions &opts,
   return src;
 }
 
-// 最小 mgpu* 运行时：把 MLIR gpu-to-llvm 生成的 host 调用映射到 CUDA driver API
+// 最小 mgpu* 运行时：把 MLIR gpu-to-llvm 生成的 host 调用映射到 CUDA driver API。
+// 所有 cu* 调用都检查返回值：早期版本忽略错误码，导致 kernel 用 host 指针
+// 非法访存时静默失败、输出全 0。现在任何失败都会打印到 stderr。
 static const char *kMgpuShimSource = R"SHIM(
 #include <cuda.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+
+static void mgpuCheck(CUresult r, const char *what) {
+  if (r != CUDA_SUCCESS) {
+    const char *s = NULL;
+    cuGetErrorString(r, &s);
+    fprintf(stderr, "[mgpu] %s failed: %s\n", what, s ? s : "unknown");
+  }
+}
+
+// CUDA driver API 必须先 cuInit(0) 才能用，否则所有调用返回
+// CUDA_ERROR_NOT_INITIALIZED("initialization error")。标准 mlir_cuda_runtime
+// 在模块构造时初始化；这里用惰性初始化，保证首次调用前完成。
+static void mgpuEnsureInit(void) {
+  static int done = 0;
+  if (done) return;
+  done = 1;
+  mgpuCheck(cuInit(0), "cuInit");
+  // driver API 不仅需要 cuInit，还需要一个“当前 context”，否则
+  // cuModuleLoadData / cuStreamCreate / cuMemAlloc 都会返回
+  // CUDA_ERROR_INVALID_CONTEXT("invalid device context")。这里使用设备 0
+  // 的 primary context 并设为 current，进程生命周期内一直保留。
+  CUdevice dev = 0;
+  mgpuCheck(cuDeviceGet(&dev, 0), "cuDeviceGet");
+  CUcontext ctx = 0;
+  mgpuCheck(cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+  mgpuCheck(cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+}
 
 CUmodule mgpuModuleLoad(void *data, size_t size) {
+  mgpuEnsureInit();
   CUmodule m = 0;
-  cuModuleLoadData(&m, data);
+  mgpuCheck(cuModuleLoadData(&m, data), "cuModuleLoadData");
   return m;
 }
-void mgpuModuleUnload(CUmodule m) { cuModuleUnload(m); }
+void mgpuModuleUnload(CUmodule m) {
+  // 进程退出阶段卸载模块，此时 context 可能已被驱动 deinit，
+  // cuModuleUnload 失败不影响已完成的计算，静默处理即可。
+  (void)cuModuleUnload(m);
+}
 CUfunction mgpuModuleGetFunction(CUmodule m, const char *name) {
+  mgpuEnsureInit();
   CUfunction f = 0;
-  cuModuleGetFunction(&f, m, name);
+  mgpuCheck(cuModuleGetFunction(&f, m, name), "cuModuleGetFunction");
   return f;
 }
 CUstream mgpuStreamCreate(void) {
+  mgpuEnsureInit();
   CUstream s = 0;
-  cuStreamCreate(&s, CU_STREAM_NON_BLOCKING);
+  mgpuCheck(cuStreamCreate(&s, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
   return s;
 }
-void mgpuStreamDestroy(CUstream s) { cuStreamDestroy(s); }
-void mgpuStreamSynchronize(CUstream s) { cuStreamSynchronize(s); }
+void mgpuStreamDestroy(CUstream s) {
+  mgpuEnsureInit();
+  mgpuCheck(cuStreamDestroy(s), "cuStreamDestroy");
+}
+void mgpuStreamSynchronize(CUstream s) {
+  mgpuEnsureInit();
+  mgpuCheck(cuStreamSynchronize(s), "cuStreamSynchronize");
+}
 void mgpuLaunchKernel(CUfunction f, intptr_t gx, intptr_t gy, intptr_t gz,
                       intptr_t bx, intptr_t by, intptr_t bz, unsigned smem,
                       CUstream s, void **params, void **extra,
                       size_t gridConst) {
-  cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, s, params, extra);
+  mgpuEnsureInit();
+  mgpuCheck(cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, s, params, extra),
+            "cuLaunchKernel");
+}
+void *mgpuMemAlloc(intptr_t sizeBytes, void *stream, char isHostShared) {
+  mgpuEnsureInit();
+  (void)stream;
+  (void)isHostShared;
+  CUdeviceptr p = 0;
+  if (cuMemAlloc(&p, (size_t)sizeBytes) != CUDA_SUCCESS) {
+    fprintf(stderr, "[mgpu] cuMemAlloc(%lld) failed\n", (long long)sizeBytes);
+    return NULL;
+  }
+  return (void *)p;
+}
+void mgpuMemFree(void *ptr, void *stream) {
+  mgpuEnsureInit();
+  (void)stream;
+  mgpuCheck(cuMemFree((CUdeviceptr)ptr), "cuMemFree");
+}
+void mgpuMemcpy(void *dst, void *src, intptr_t sizeBytes, void *stream) {
+  mgpuEnsureInit();
+  (void)stream;
+  mgpuCheck(cuMemcpy((CUdeviceptr)dst, (CUdeviceptr)src, (size_t)sizeBytes),
+            "cuMemcpy");
+}
+void mgpuMemset32(void *dst, unsigned int value, intptr_t sizeBytes,
+                  void *stream) {
+  mgpuEnsureInit();
+  (void)stream;
+  mgpuCheck(cuMemsetD32((CUdeviceptr)dst, value, (size_t)sizeBytes / 4),
+            "cuMemsetD32");
 }
 )SHIM";
+
+// GPU AOT：为 gpu.launch 体内引用的每个 host memref 插入设备内存分配与
+// H2D/D2H 拷贝，保证 kernel 拿到的是设备指针。此前直接把 host 指针作为
+// kernel 参数，kernel 非法访存导致输出全 0。
+// 采用 GPU-to-LLVM 运行时所需的标准 async 令牌形式：
+//   %s0 = gpu.wait async
+//   %d, %ta = gpu.alloc async [%s0] : T
+//   %tc = gpu.memcpy async [%ta] %d, %host : T, T
+//   gpu.wait [%tc]                 // 保证 H2D 完成后才启动 kernel
+//   gpu.launch ...                 // body 内 host memref 已替换为 %d
+//   %s1 = gpu.wait async
+//   %t = gpu.memcpy async [%s1] %host, %d : T, T   // D2H
+//   %u = gpu.dealloc async [%t] %d : T
+//   gpu.wait [%u]
+static mlir::LogicalResult
+insertGpuDeviceMemoryTransfers(mlir::ModuleOp module) {
+  using namespace mlir;
+  SmallVector<gpu::LaunchOp> launches;
+  module.walk([&](gpu::LaunchOp l) { launches.push_back(l); });
+  OpBuilder b(module.getContext());
+  Type tokenTy = gpu::AsyncTokenType::get(module.getContext());
+
+  for (gpu::LaunchOp launch : launches) {
+    Location loc = launch.getLoc();
+    // 收集 launch body 内引用、但定义在 launch 之外的值（即被 outline 成
+    // kernel 参数的自由变量），只处理 memref。
+    llvm::SetVector<Value> captured;
+    getUsedValuesDefinedAbove(launch.getBody(), captured);
+    SmallVector<Value> hostMemrefs;
+    for (Value v : captured)
+      if (isa<MemRefType>(v.getType()))
+        hostMemrefs.push_back(v);
+    if (hostMemrefs.empty())
+      continue;
+
+    // 1) 设备分配 + H2D，并把 body 内的 host memref 使用替换为设备 memref
+    b.setInsertionPoint(launch);
+    Value tok =
+        gpu::WaitOp::create(b, loc, tokenTy, ValueRange{}).getResult(0);
+    SmallVector<std::pair<Value, Value>> devHost; // (device, host)
+    for (Value host : hostMemrefs) {
+      auto memTy = cast<MemRefType>(host.getType());
+      SmallVector<Value> dynSizes;
+      for (auto [i, dim] : llvm::enumerate(memTy.getShape()))
+        if (ShapedType::isDynamic(dim))
+          dynSizes.push_back(memref::DimOp::create(b, loc, host, i));
+      auto alloc = gpu::AllocOp::create(b, loc, memTy, tokenTy,
+                                        ValueRange{tok}, dynSizes,
+                                        ValueRange{}, /*hostShared=*/false);
+      tok = alloc.getAsyncToken();
+      auto cp = gpu::MemcpyOp::create(b, loc, tokenTy, ValueRange{tok},
+                                      alloc.getMemref(), host);
+      tok = cp.getAsyncToken();
+      replaceAllUsesInRegionWith(host, alloc.getMemref(), launch.getBody());
+      devHost.emplace_back(alloc.getMemref(), host);
+    }
+    gpu::WaitOp::create(b, loc, Type(), ValueRange{tok});
+
+    // 2) D2H + 释放（launch 之后）
+    b.setInsertionPointAfter(launch);
+    tok = gpu::WaitOp::create(b, loc, tokenTy, ValueRange{}).getResult(0);
+    for (auto &[dev, host] : devHost) {
+      auto cp =
+          gpu::MemcpyOp::create(b, loc, tokenTy, ValueRange{tok}, host, dev);
+      tok = cp.getAsyncToken();
+    }
+    for (auto &[dev, host] : devHost) {
+      auto de =
+          gpu::DeallocOp::create(b, loc, tokenTy, ValueRange{tok}, dev);
+      tok = de.getAsyncToken();
+    }
+    gpu::WaitOp::create(b, loc, Type(), ValueRange{tok});
+  }
+  return success();
+}
 
 static llvm::Expected<std::string>
 runGpuAot(mlir::ModuleOp module, const GpuAotOptions &opts,
@@ -440,7 +591,13 @@ runGpuAot(mlir::ModuleOp module, const GpuAotOptions &opts,
   std::string shimObj = base + "_mgpu_shim.o";
   std::string exePath = base + "_gpu";
 
-  // 1) 写 GPU 高层 IR（gpu.launch + func/memref/arith/scf）
+  // 1) 为 gpu.launch 的 memref 参数插入设备内存分配与 H2D/D2H 拷贝，
+  //    避免把 host 指针直接传给 kernel（否则 kernel 非法访存、输出全 0）
+  if (failed(insertGpuDeviceMemoryTransfers(module)))
+    return createStringError(inconvertibleErrorCode(),
+                             "gpu device memory rewrite failed");
+
+  // 2) 写 GPU 高层 IR（gpu.launch + func/memref/arith/scf）
   {
     std::error_code ec;
     raw_fd_ostream os(gpuMlirPath, ec, sys::fs::OF_None);
