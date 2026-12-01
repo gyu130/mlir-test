@@ -52,7 +52,9 @@ static bool isHwOp(Operation *op) {
 // 把设备子图替换成手写 gpu.launch kernel
 static bool isTensorOp(Operation *op) {
   return isa<AddTensorOp, MulTensorOp, SubTensorOp, DivTensorOp, ReluTensorOp,
-             IdentityTensorOp, CmpITensorOp>(op);
+             IdentityTensorOp, CmpITensorOp, SigmoidTensorOp, TanhTensorOp,
+             MaxPool2dTensorOp, AvgPool2dTensorOp, BatchNormTensorOp,
+             SoftmaxTensorOp, MatMulTensorOp, Conv2dTensorOp>(op);
 }
 
 // 以 hw / 逐元素张量算子为种子，沿纯算子 def-use 边做双向闭包（仅同一基本块内）

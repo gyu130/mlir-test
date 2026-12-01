@@ -177,6 +177,11 @@ struct LowerMyDialectPrintPass
     target.addIllegalOp<mydialect::ConcatTensorOp>();
     target.addIllegalOp<mydialect::Conv2dTensorOp>();
     target.addIllegalOp<mydialect::SoftmaxTensorOp>();
+    target.addIllegalOp<mydialect::SigmoidTensorOp>();
+    target.addIllegalOp<mydialect::TanhTensorOp>();
+    target.addIllegalOp<mydialect::MaxPool2dTensorOp>();
+    target.addIllegalOp<mydialect::AvgPool2dTensorOp>();
+    target.addIllegalOp<mydialect::BatchNormTensorOp>();
     // SimpleCParser 桥接 op：由 pass.cpp 里的 TensorToScalarOpLowering /
     // ScalarToTensorOpLowering 转成 memref.load / memref.alloc+store
     target.addIllegalOp<mydialect::TensorToScalarOp>();

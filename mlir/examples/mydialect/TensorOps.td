@@ -310,6 +310,98 @@ def SoftmaxTensorOp : Op<MyDialect, "softmax_tensor", [
   let assemblyFormat = "$x `,` $axis attr-dict `:` type($res)";
 }
 
+//===================== Sigmoid sigmoid_tensor =====================
+// 逐元素 1/(1+exp(-x))。支持任意元素类型（float 用 math.sigmoid，
+// 整数自动 cast 到 float 再 sigmoid 再 cast 回整数）。
+def SigmoidTensorOp : Op<MyDialect, "sigmoid_tensor", [
+  Pure,
+  SameOperandsAndResultType
+]> {
+  let arguments = (ins MyTensorType:$x);
+  let results = (outs MyTensorType:$res);
+  let hasVerifier = 1;
+  let assemblyFormat = "$x attr-dict `:` type($res)";
+}
+
+//===================== Tanh tanh_tensor =====================
+// 逐元素 tanh(x)。支持任意元素类型（float 用 math.tanh，整数 cast 到 float）。
+def TanhTensorOp : Op<MyDialect, "tanh_tensor", [
+  Pure,
+  SameOperandsAndResultType
+]> {
+  let arguments = (ins MyTensorType:$x);
+  let results = (outs MyTensorType:$res);
+  let hasVerifier = 1;
+  let assemblyFormat = "$x attr-dict `:` type($res)";
+}
+
+//===================== 2D Max Pool maxpool2d_tensor =====================
+// 简化 NCHW 实现：
+//   input:  [N, C, H, W]
+//   output: [N, C, OH, OW]，OH/OW 计算公式同 Conv2dTensorOp：
+//     OH = (H + pad_top + pad_bot - dil_h*(kH-1) - 1)/stride_h + 1
+//     OW = (W + pad_left + pad_right - dil_w*(kW-1) - 1)/stride_w
+// 属性 pads=[top,left,bottom,right], strides=[h,w], dilations=[h,w]
+// 仅支持 rank-4 + 静态 shape。
+def MaxPool2dTensorOp : Op<MyDialect, "maxpool2d_tensor", [
+  Pure,
+  DeclareOpInterfaceMethods<InferTypeOpInterface>
+]> {
+  let arguments = (ins
+    MyTensorType:$input,
+    DefaultValuedAttr<ArrayAttr, "{}">:$kernel_shape,
+    OptionalAttr<ArrayAttr>:$pads,
+    DefaultValuedAttr<ArrayAttr, "{}">:$strides,
+    DefaultValuedAttr<ArrayAttr, "{}">:$dilations
+  );
+  let results = (outs MyTensorType:$output);
+  let hasVerifier = 1;
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($output)";
+}
+
+//===================== 2D Avg Pool avgpool2d_tensor =====================
+// 同 MaxPool2dTensorOp shape 推导，区别是窗口内算平均（sum/窗口大小）。
+// 额外属性 count_include_pad：是否把 pad 元素算入分母（默认 1=是）。
+def AvgPool2dTensorOp : Op<MyDialect, "avgpool2d_tensor", [
+  Pure,
+  DeclareOpInterfaceMethods<InferTypeOpInterface>
+]> {
+  let arguments = (ins
+    MyTensorType:$input,
+    DefaultValuedAttr<ArrayAttr, "{}">:$kernel_shape,
+    OptionalAttr<ArrayAttr>:$pads,
+    DefaultValuedAttr<ArrayAttr, "{}">:$strides,
+    DefaultValuedAttr<ArrayAttr, "{}">:$dilations,
+    DefaultValuedAttr<BoolAttr, "1">:$count_include_pad
+  );
+  let results = (outs MyTensorType:$output);
+  let hasVerifier = 1;
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($output)";
+}
+
+//===================== BatchNorm (NCHW) batch_norm_tensor =====================
+// batch normalize：
+//   y = gamma * (x - mean) / sqrt(var + epsilon) + beta
+// 简化实现：input[N,C,H,W]，gamma/beta/mean/var 均为 [C] 1-D 张量。
+// output shape = input shape。支持任意元素类型（gamma/beta/mean/var
+// 的元素类型与 input 必须一致）。
+def BatchNormTensorOp : Op<MyDialect, "batch_norm_tensor", [
+  Pure,
+  DeclareOpInterfaceMethods<InferTypeOpInterface>
+]> {
+  let arguments = (ins
+    MyTensorType:$input,
+    MyTensorType:$gamma,
+    MyTensorType:$beta,
+    MyTensorType:$mean,
+    MyTensorType:$var,
+    F32Attr:$epsilon
+  );
+  let results = (outs MyTensorType:$output);
+  let hasVerifier = 1;
+  let assemblyFormat = "$input `,` $gamma `,` $beta `,` $mean `,` $var attr-dict `:` type($input) `,` type($gamma) `,` type($beta) `,` type($mean) `,` type($var) `->` type($output)";
+}
+
 
 // ===================== 循环算子：对标 ONNX Loop =====================
 // 注意：本算子不同于 mydialect.td 中既有的标量 ForOp/YieldOp，必须使用

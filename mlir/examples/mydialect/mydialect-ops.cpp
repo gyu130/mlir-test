@@ -769,6 +769,225 @@ LogicalResult Conv2dTensorOp::verify() {
   return success();
 }
 
+// ---------------- SigmoidTensorOp ----------------
+// SameOperandsAndResultType trait 自动保证 input/res shape + elemType 一致。
+LogicalResult SigmoidTensorOp::verify() {
+  auto xTy = llvm::dyn_cast<mydialect::MyTensorType>(getX().getType());
+  auto resTy = llvm::dyn_cast<mydialect::MyTensorType>(getRes().getType());
+  if (!xTy || !resTy) return emitOpError("operands must be MyTensorType");
+  if (xTy.getShape() != resTy.getShape())
+    return emitOpError("input/result shape mismatch");
+  if (xTy.getElementType() != resTy.getElementType())
+    return emitOpError("input/result element type mismatch");
+  return success();
+}
+
+// ---------------- TanhTensorOp ----------------
+LogicalResult TanhTensorOp::verify() {
+  auto xTy = llvm::dyn_cast<mydialect::MyTensorType>(getX().getType());
+  auto resTy = llvm::dyn_cast<mydialect::MyTensorType>(getRes().getType());
+  if (!xTy || !resTy) return emitOpError("operands must be MyTensorType");
+  if (xTy.getShape() != resTy.getShape())
+    return emitOpError("input/result shape mismatch");
+  if (xTy.getElementType() != resTy.getElementType())
+    return emitOpError("input/result element type mismatch");
+  return success();
+}
+
+// ---------------- MaxPool2dTensorOp ----------------
+static ArrayAttr poolGetOrPad(ArrayAttr a, MLIRContext *ctx, int64_t n,
+                              int64_t def) {
+  if (a && (int64_t)a.size() == n) return a;
+  SmallVector<Attribute> vec;
+  for (int64_t i = 0; i < n; ++i)
+    vec.push_back(IntegerAttr::get(IndexType::get(ctx), def));
+  return ArrayAttr::get(ctx, vec);
+}
+
+// pool 输出 shape 推导：OH/OW 公式同 Conv2d
+static bool inferPool2dOutShape(MyTensorType inputTy,
+                                ArrayAttr kernelShape,
+                                ArrayAttr pads,
+                                ArrayAttr strides,
+                                ArrayAttr dilations,
+                                SmallVectorImpl<Attribute> &outShape) {
+  int64_t H = shapeAt(inputTy, 2);
+  int64_t W = shapeAt(inputTy, 3);
+  int64_t N = shapeAt(inputTy, 0);
+  int64_t C = shapeAt(inputTy, 1);
+
+  int64_t kH = mlir::cast<IntegerAttr>(kernelShape[0]).getInt();
+  int64_t kW = mlir::cast<IntegerAttr>(kernelShape[1]).getInt();
+
+  int64_t padTop    = mlir::cast<IntegerAttr>(pads[0]).getInt();
+  int64_t padLeft   = mlir::cast<IntegerAttr>(pads[1]).getInt();
+  int64_t padBottom = mlir::cast<IntegerAttr>(pads[2]).getInt();
+  int64_t padRight  = mlir::cast<IntegerAttr>(pads[3]).getInt();
+
+  int64_t strideH = mlir::cast<IntegerAttr>(strides[0]).getInt();
+  int64_t strideW = mlir::cast<IntegerAttr>(strides[1]).getInt();
+  int64_t dilH    = mlir::cast<IntegerAttr>(dilations[0]).getInt();
+  int64_t dilW    = mlir::cast<IntegerAttr>(dilations[1]).getInt();
+
+  if (strideH <= 0 || strideW <= 0 || dilH <= 0 || dilW <= 0)
+    return false;
+  if (kH <= 0 || kW <= 0) return false;
+
+  int64_t OH = (H + padTop + padBottom - dilH * (kH - 1) - 1) / strideH + 1;
+  int64_t OW = (W + padLeft + padRight - dilW * (kW - 1) - 1) / strideW + 1;
+  if (OH < 1 || OW < 1) return false;
+
+  MLIRContext *ctx = inputTy.getContext();
+  outShape.push_back(IntegerAttr::get(IndexType::get(ctx), N));
+  outShape.push_back(IntegerAttr::get(IndexType::get(ctx), C));
+  outShape.push_back(IntegerAttr::get(IndexType::get(ctx), OH));
+  outShape.push_back(IntegerAttr::get(IndexType::get(ctx), OW));
+  return true;
+}
+
+LogicalResult MaxPool2dTensorOp::inferReturnTypes(
+    MLIRContext *ctx, std::optional<Location> loc, ValueRange operands,
+    DictionaryAttr attrs, OpaqueProperties properties, RegionRange regions,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  if (operands.empty()) return failure();
+  auto &props = *properties.as<const Properties *>();
+  auto inputTy = llvm::dyn_cast<mydialect::MyTensorType>(operands[0].getType());
+  if (!inputTy) return failure();
+  if (inputTy.getShape().size() != 4) return failure();
+
+  ArrayAttr kernel = props.kernel_shape;
+  ArrayAttr pads = props.pads;
+  ArrayAttr strides = props.strides;
+  ArrayAttr dilations = props.dilations;
+  if (!kernel || kernel.size() != 2) return failure();
+  MLIRContext *mctx = inputTy.getContext();
+  if (!strides || strides.empty()) strides = poolGetOrPad(nullptr, mctx, 2, 1);
+  if (!dilations || dilations.empty()) dilations = poolGetOrPad(nullptr, mctx, 2, 1);
+  if (!pads) pads = poolGetOrPad(nullptr, mctx, 4, 0);
+
+  SmallVector<Attribute> outShape;
+  if (!inferPool2dOutShape(inputTy, kernel, pads, strides, dilations, outShape))
+    return failure();
+
+  inferredReturnTypes.push_back(mydialect::MyTensorType::get(
+      ctx, ArrayAttr::get(ctx, outShape), inputTy.getElementType()));
+  return success();
+}
+
+LogicalResult MaxPool2dTensorOp::verify() {
+  auto inputTy = llvm::dyn_cast<mydialect::MyTensorType>(getInput().getType());
+  auto outTy = llvm::dyn_cast<mydialect::MyTensorType>(getOutput().getType());
+  if (!inputTy || !outTy) return emitOpError("operands must be MyTensorType");
+  if (inputTy.getShape().size() != 4)
+    return emitOpError("maxpool2d requires rank-4 input (NCHW)");
+  if (inputTy.getElementType() != outTy.getElementType())
+    return emitOpError("element types must match");
+  // 基础 sanity：kernel_shape 必须 2 元素且 >0
+  auto ks = getKernelShape();
+  if (!ks || ks.size() != 2)
+    return emitOpError("kernel_shape must be [kH, kW]");
+  for (auto a : ks)
+    if (mlir::cast<IntegerAttr>(a).getInt() <= 0)
+      return emitOpError("kernel_shape entries must be positive");
+  return success();
+}
+
+// ---------------- AvgPool2dTensorOp ----------------
+LogicalResult AvgPool2dTensorOp::inferReturnTypes(
+    MLIRContext *ctx, std::optional<Location> loc, ValueRange operands,
+    DictionaryAttr attrs, OpaqueProperties properties, RegionRange regions,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  if (operands.empty()) return failure();
+  auto &props = *properties.as<const Properties *>();
+  auto inputTy = llvm::dyn_cast<mydialect::MyTensorType>(operands[0].getType());
+  if (!inputTy) return failure();
+  if (inputTy.getShape().size() != 4) return failure();
+
+  ArrayAttr kernel = props.kernel_shape;
+  ArrayAttr pads = props.pads;
+  ArrayAttr strides = props.strides;
+  ArrayAttr dilations = props.dilations;
+  if (!kernel || kernel.size() != 2) return failure();
+  MLIRContext *mctx = inputTy.getContext();
+  if (!strides || strides.empty()) strides = poolGetOrPad(nullptr, mctx, 2, 1);
+  if (!dilations || dilations.empty()) dilations = poolGetOrPad(nullptr, mctx, 2, 1);
+  if (!pads) pads = poolGetOrPad(nullptr, mctx, 4, 0);
+
+  SmallVector<Attribute> outShape;
+  if (!inferPool2dOutShape(inputTy, kernel, pads, strides, dilations, outShape))
+    return failure();
+
+  inferredReturnTypes.push_back(mydialect::MyTensorType::get(
+      ctx, ArrayAttr::get(ctx, outShape), inputTy.getElementType()));
+  return success();
+}
+
+LogicalResult AvgPool2dTensorOp::verify() {
+  auto inputTy = llvm::dyn_cast<mydialect::MyTensorType>(getInput().getType());
+  auto outTy = llvm::dyn_cast<mydialect::MyTensorType>(getOutput().getType());
+  if (!inputTy || !outTy) return emitOpError("operands must be MyTensorType");
+  if (inputTy.getShape().size() != 4)
+    return emitOpError("avgpool2d requires rank-4 input (NCHW)");
+  if (inputTy.getElementType() != outTy.getElementType())
+    return emitOpError("element types must match");
+  auto ks = getKernelShape();
+  if (!ks || ks.size() != 2)
+    return emitOpError("kernel_shape must be [kH, kW]");
+  for (auto a : ks)
+    if (mlir::cast<IntegerAttr>(a).getInt() <= 0)
+      return emitOpError("kernel_shape entries must be positive");
+  return success();
+}
+
+// ---------------- BatchNormTensorOp ----------------
+LogicalResult BatchNormTensorOp::inferReturnTypes(
+    MLIRContext *ctx, std::optional<Location> loc, ValueRange operands,
+    DictionaryAttr attrs, OpaqueProperties properties, RegionRange regions,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  if (operands.empty()) return failure();
+  auto inputTy = llvm::dyn_cast<mydialect::MyTensorType>(operands[0].getType());
+  if (!inputTy || inputTy.getShape().size() != 4) return failure();
+  inferredReturnTypes.push_back(inputTy);
+  return success();
+}
+
+LogicalResult BatchNormTensorOp::verify() {
+  auto inputTy  = llvm::dyn_cast<mydialect::MyTensorType>(getInput().getType());
+  auto outTy    = llvm::dyn_cast<mydialect::MyTensorType>(getOutput().getType());
+  auto gammaTy  = llvm::dyn_cast<mydialect::MyTensorType>(getGamma().getType());
+  auto betaTy   = llvm::dyn_cast<mydialect::MyTensorType>(getBeta().getType());
+  auto meanTy   = llvm::dyn_cast<mydialect::MyTensorType>(getMean().getType());
+  auto varTy    = llvm::dyn_cast<mydialect::MyTensorType>(getVar().getType());
+  if (!inputTy || !outTy || !gammaTy || !betaTy || !meanTy || !varTy)
+    return emitOpError("all operands must be MyTensorType");
+  if (inputTy.getShape().size() != 4)
+    return emitOpError("batch_norm requires rank-4 input (NCHW)");
+  // gamma/beta/mean/var 必须都是 rank-1 且长度 == C
+  int64_t C = shapeAt(inputTy, 1);
+  auto check1d = [&](mydialect::MyTensorType t, StringRef name) -> LogicalResult {
+    if (t.getShape().size() != 1) {
+      emitOpError(name + " must be rank-1 [C]");
+      return failure();
+    }
+    if (shapeAt(t, 0) != C) {
+      emitOpError(name + " length must equal input C dim");
+      return failure();
+    }
+    return success();
+  };
+  if (failed(check1d(gammaTy, "gamma"))) return failure();
+  if (failed(check1d(betaTy, "beta"))) return failure();
+  if (failed(check1d(meanTy, "mean"))) return failure();
+  if (failed(check1d(varTy, "var"))) return failure();
+  // 元素类型一致（input/output/gamma/beta/mean/var）
+  mlir::Type et = inputTy.getElementType();
+  if (outTy.getElementType() != et || gammaTy.getElementType() != et ||
+      betaTy.getElementType() != et || meanTy.getElementType() != et ||
+      varTy.getElementType() != et)
+    return emitOpError("all element types must match");
+  return success();
+}
+
 // ---------------- LoopYieldOp ----------------
 LogicalResult LoopYieldOp::verify() {
   // cond：接受 i1 标量 或 0维 tensor<i1>

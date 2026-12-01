@@ -1618,6 +1618,59 @@ struct ExpTensorOpLowering
   }
 };
 
+// ========== SigmoidTensorOp: sigmoid_tensor → linalg.generic + 1/(1+exp(-x)) ==========
+struct SigmoidTensorOpLowering
+    : public mlir::OpConversionPattern<mydialect::SigmoidTensorOp> {
+  using mlir::OpConversionPattern<mydialect::SigmoidTensorOp>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mydialect::SigmoidTensorOp op, mydialect::SigmoidTensorOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    const auto &tc = *getTypeConverter();
+    auto resTy = mlir::cast<mlir::MemRefType>(
+        tc.convertType(op.getRes().getType()));
+    mlir::Value src = ensureMemref(adaptor.getX(), tc, rewriter, loc);
+    auto res = allocMemrefLike(rewriter, loc, resTy, src);
+    emitLinalgGeneric(rewriter, loc, mlir::ValueRange{src}, res,
+                      [&](mlir::OpBuilder &b, mlir::Location l,
+                          mlir::ValueRange args) -> mlir::Value {
+      // sigmoid(x) = 1 / (1 + exp(-x))
+      auto negX = mlir::arith::NegFOp::create(b, l, args[0]);
+      auto expNeg = mlir::math::ExpOp::create(b, l, negX);
+      auto one = mlir::arith::ConstantOp::create(b, l,
+                     mlir::FloatAttr::get(
+                         mlir::cast<mlir::FloatType>(args[0].getType()), 1.0));
+      auto denom = mlir::arith::AddFOp::create(b, l, one, expNeg);
+      return mlir::arith::DivFOp::create(b, l, one, denom);
+    });
+    rewriter.replaceOp(op, res.getResult());
+    return mlir::success();
+  }
+};
+
+// ========== TanhTensorOp: tanh_tensor → linalg.generic + math.tanh ==========
+struct TanhTensorOpLowering
+    : public mlir::OpConversionPattern<mydialect::TanhTensorOp> {
+  using mlir::OpConversionPattern<mydialect::TanhTensorOp>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mydialect::TanhTensorOp op, mydialect::TanhTensorOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    const auto &tc = *getTypeConverter();
+    auto resTy = mlir::cast<mlir::MemRefType>(
+        tc.convertType(op.getRes().getType()));
+    mlir::Value src = ensureMemref(adaptor.getX(), tc, rewriter, loc);
+    auto res = allocMemrefLike(rewriter, loc, resTy, src);
+    emitLinalgGeneric(rewriter, loc, mlir::ValueRange{src}, res,
+                      [&](mlir::OpBuilder &b, mlir::Location l,
+                          mlir::ValueRange args) -> mlir::Value {
+      return mlir::math::TanhOp::create(b, l, args[0]).getResult();
+    });
+    rewriter.replaceOp(op, res.getResult());
+    return mlir::success();
+  }
+};
+
 // ========== ConcatTensorOp: concat_tensor → 逐层循环 + memref.store ==========
 // 沿 axis 把所有输入拷贝到输出。实现：对每个输入 in，计算其在输出中的
 // 起始偏移 offset[axis]（累加前面输入的 shape[axis]），然后双层循环
@@ -1966,6 +2019,367 @@ struct SoftmaxTensorOpLowering
   }
 };
 
+// ========== MaxPool2dTensorOp: maxpool2d_tensor → 展平窗口循环 + scf.for yield ==========
+// 外层 emitLoopNestMemref 提供 (N,C,OH,OW)；
+// 内层用一个 value-yielding scf.for 展平 kH*kW 次窗口扫描，curMax 通过
+// for's region iter arg carry-in/out。
+struct MaxPool2dTensorOpLowering
+    : public mlir::OpConversionPattern<mydialect::MaxPool2dTensorOp> {
+  using mlir::OpConversionPattern<
+      mydialect::MaxPool2dTensorOp>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mydialect::MaxPool2dTensorOp op,
+      mydialect::MaxPool2dTensorOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    const auto &tc = *getTypeConverter();
+    auto inputTy = mlir::cast<mlir::MemRefType>(adaptor.getInput().getType());
+    if (!inputTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(op, "maxpool2d requires static shape");
+    auto resTy = mlir::cast<mlir::MemRefType>(
+        tc.convertType(op.getOutput().getType()));
+    mlir::Value src = ensureMemref(adaptor.getInput(), tc, rewriter, loc);
+    auto out = allocMemrefLike(rewriter, loc, resTy, src);
+    mlir::Type elemTy = resTy.getElementType();
+
+    // 属性解析
+    auto ksAttr = op.getKernelShape();
+    auto padsAttr = op.getPadsAttr();
+    auto stridesAttr = op.getStrides();
+    auto dilsAttr = op.getDilations();
+    auto mkInt = [&](int64_t v) {
+      return mlir::IntegerAttr::get(rewriter.getIndexType(), v);
+    };
+    auto ensure2 = [&](mlir::ArrayAttr a, int64_t def) -> mlir::ArrayAttr {
+      if (a && (int64_t)a.size() == 2) return a;
+      return mlir::ArrayAttr::get(rewriter.getContext(),
+                                  {mkInt(def), mkInt(def)});
+    };
+    auto ensure4 = [&](mlir::ArrayAttr a, int64_t def) -> mlir::ArrayAttr {
+      if (a && (int64_t)a.size() == 4) return a;
+      return mlir::ArrayAttr::get(rewriter.getContext(),
+                                  {mkInt(def), mkInt(def), mkInt(def), mkInt(def)});
+    };
+    stridesAttr = ensure2(stridesAttr, 1);
+    dilsAttr    = ensure2(dilsAttr, 1);
+    padsAttr    = ensure4(padsAttr, 0);
+    int64_t kH = mlir::cast<mlir::IntegerAttr>(ksAttr[0]).getInt();
+    int64_t kW = mlir::cast<mlir::IntegerAttr>(ksAttr[1]).getInt();
+    int64_t padTop = mlir::cast<mlir::IntegerAttr>(padsAttr[0]).getInt();
+    int64_t padL   = mlir::cast<mlir::IntegerAttr>(padsAttr[1]).getInt();
+    int64_t strideH = mlir::cast<mlir::IntegerAttr>(stridesAttr[0]).getInt();
+    int64_t strideW = mlir::cast<mlir::IntegerAttr>(stridesAttr[1]).getInt();
+    int64_t dilH = mlir::cast<mlir::IntegerAttr>(dilsAttr[0]).getInt();
+    int64_t dilW = mlir::cast<mlir::IntegerAttr>(dilsAttr[1]).getInt();
+    int64_t H = inputTy.getDimSize(2);
+    int64_t W = inputTy.getDimSize(3);
+    int64_t flatKH = kH * kW;
+
+    mlir::Value negInf;
+    if (auto ft = mlir::dyn_cast<mlir::FloatType>(elemTy))
+      negInf = mlir::arith::ConstantOp::create(rewriter, loc,
+          mlir::FloatAttr::get(ft, llvm::APFloat::getInf(ft.getFloatSemantics(), true)));
+    else {
+      auto it = mlir::cast<mlir::IntegerType>(elemTy);
+      negInf = mlir::arith::ConstantOp::create(rewriter, loc,
+          mlir::IntegerAttr::get(it, llvm::APInt::getSignedMinValue(it.getWidth())));
+    }
+
+    emitLoopNestMemref(rewriter, loc, out.getResult(),
+        [&](llvm::ArrayRef<mlir::Value> outIdxs) {
+      auto n = outIdxs[0], c = outIdxs[1], oh = outIdxs[2], ow = outIdxs[3];
+
+      auto c0I = mlir::arith::ConstantIndexOp::create(rewriter, loc, 0);
+      auto c1I = mlir::arith::ConstantIndexOp::create(rewriter, loc, 1);
+      auto cFlatKH = mlir::arith::ConstantIndexOp::create(rewriter, loc, flatKH);
+      auto ckW = mlir::arith::ConstantIndexOp::create(rewriter, loc, kW);
+      auto dilHV  = mlir::arith::ConstantIndexOp::create(rewriter, loc, dilH);
+      auto dilWV  = mlir::arith::ConstantIndexOp::create(rewriter, loc, dilW);
+      auto padTopV = mlir::arith::ConstantIndexOp::create(rewriter, loc, padTop);
+      auto padLV   = mlir::arith::ConstantIndexOp::create(rewriter, loc, padL);
+      auto strideHV = mlir::arith::ConstantIndexOp::create(rewriter, loc, strideH);
+      auto strideWV = mlir::arith::ConstantIndexOp::create(rewriter, loc, strideW);
+      auto hUBV = mlir::arith::ConstantIndexOp::create(rewriter, loc, H);
+      auto wUBV = mlir::arith::ConstantIndexOp::create(rewriter, loc, W);
+
+      // value-yielding scf.for: iterates flatKH times, carry curMax
+      auto forOp = mlir::scf::ForOp::create(rewriter, loc,
+          c0I, cFlatKH, c1I, /*iterArgs=*/negInf);
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&forOp.getBodyRegion().front());
+      auto i = forOp.getInductionVar();
+      auto curMax = forOp.getRegionIterArg(0);
+
+      auto kh = mlir::arith::DivUIOp::create(rewriter, loc, i, ckW);
+      auto kw = mlir::arith::RemUIOp::create(rewriter, loc, i, ckW);
+      auto ohS = mlir::arith::SubIOp::create(rewriter, loc, oh, padTopV);
+      auto ohkh = mlir::arith::MulIOp::create(rewriter, loc, kh, dilHV);
+      auto ih = mlir::arith::AddIOp::create(rewriter, loc, ohkh,
+                   mlir::arith::MulIOp::create(rewriter, loc, ohS, strideHV));
+      auto owS = mlir::arith::SubIOp::create(rewriter, loc, ow, padLV);
+      auto owkw = mlir::arith::MulIOp::create(rewriter, loc, kw, dilWV);
+      auto iw = mlir::arith::AddIOp::create(rewriter, loc, owkw,
+                   mlir::arith::MulIOp::create(rewriter, loc, owS, strideWV));
+
+      auto hOk = mlir::arith::CmpIOp::create(rewriter, loc,
+                   mlir::arith::CmpIPredicate::sge, ih, c0I);
+      auto hOk2 = mlir::arith::CmpIOp::create(rewriter, loc,
+                   mlir::arith::CmpIPredicate::slt, ih, hUBV);
+      auto wOk = mlir::arith::CmpIOp::create(rewriter, loc,
+                   mlir::arith::CmpIPredicate::sge, iw, c0I);
+      auto wOk2 = mlir::arith::CmpIOp::create(rewriter, loc,
+                   mlir::arith::CmpIPredicate::slt, iw, wUBV);
+      auto valid = mlir::arith::AndIOp::create(rewriter, loc,
+                      mlir::arith::AndIOp::create(rewriter, loc, hOk, hOk2),
+                      mlir::arith::AndIOp::create(rewriter, loc, wOk, wOk2));
+
+      mlir::SmallVector<mlir::Value> srcIdxs = {n, c, ih, iw};
+      auto val = mlir::memref::LoadOp::create(rewriter, loc, src, srcIdxs);
+      mlir::Value picked = mlir::arith::SelectOp::create(rewriter, loc,
+                               valid, val, negInf);
+      mlir::Value newMax;
+      if (mlir::isa<mlir::FloatType>(elemTy))
+        newMax = mlir::arith::SelectOp::create(rewriter, loc,
+                     mlir::arith::CmpFOp::create(rewriter, loc,
+                         mlir::arith::CmpFPredicate::OGT, picked, curMax),
+                     picked, curMax);
+      else
+        newMax = mlir::arith::SelectOp::create(rewriter, loc,
+                     mlir::arith::CmpIOp::create(rewriter, loc,
+                         mlir::arith::CmpIPredicate::sgt, picked, curMax),
+                     picked, curMax);
+
+      rewriter.setInsertionPointToEnd(&forOp.getBodyRegion().front());
+      mlir::scf::YieldOp::create(rewriter, loc, newMax);
+
+      // forOp 之后：存最终 max
+      rewriter.setInsertionPointAfter(forOp);
+      auto finalMax = forOp.getResult(0);
+      mlir::memref::StoreOp::create(rewriter, loc, finalMax, out, outIdxs);
+    });
+
+    rewriter.replaceOp(op, out.getResult());
+    return mlir::success();
+  }
+};
+
+// ========== AvgPool2dTensorOp: avgpool2d_tensor → value-yielding scf.for ==========
+// 同 MaxPool2d，但窗口内算 sum（carry curSum），再除以 kH*kW。
+struct AvgPool2dTensorOpLowering
+    : public mlir::OpConversionPattern<mydialect::AvgPool2dTensorOp> {
+  using mlir::OpConversionPattern<
+      mydialect::AvgPool2dTensorOp>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mydialect::AvgPool2dTensorOp op,
+      mydialect::AvgPool2dTensorOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    const auto &tc = *getTypeConverter();
+    auto inputTy = mlir::cast<mlir::MemRefType>(adaptor.getInput().getType());
+    if (!inputTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(op, "avgpool2d requires static shape");
+    auto resTy = mlir::cast<mlir::MemRefType>(
+        tc.convertType(op.getOutput().getType()));
+    mlir::Value src = ensureMemref(adaptor.getInput(), tc, rewriter, loc);
+    auto out = allocMemrefLike(rewriter, loc, resTy, src);
+    mlir::Type elemTy = resTy.getElementType();
+
+    auto ksAttr = op.getKernelShape();
+    auto padsAttr = op.getPadsAttr();
+    auto stridesAttr = op.getStrides();
+    auto dilsAttr = op.getDilations();
+    auto mkInt = [&](int64_t v) {
+      return mlir::IntegerAttr::get(rewriter.getIndexType(), v);
+    };
+    auto ensure2 = [&](mlir::ArrayAttr a, int64_t def) -> mlir::ArrayAttr {
+      if (a && (int64_t)a.size() == 2) return a;
+      return mlir::ArrayAttr::get(rewriter.getContext(), {mkInt(def), mkInt(def)});
+    };
+    auto ensure4 = [&](mlir::ArrayAttr a, int64_t def) -> mlir::ArrayAttr {
+      if (a && (int64_t)a.size() == 4) return a;
+      return mlir::ArrayAttr::get(rewriter.getContext(),
+                                  {mkInt(def), mkInt(def), mkInt(def), mkInt(def)});
+    };
+    stridesAttr = ensure2(stridesAttr, 1);
+    dilsAttr    = ensure2(dilsAttr, 1);
+    padsAttr    = ensure4(padsAttr, 0);
+    int64_t kH = mlir::cast<mlir::IntegerAttr>(ksAttr[0]).getInt();
+    int64_t kW = mlir::cast<mlir::IntegerAttr>(ksAttr[1]).getInt();
+    int64_t padTop = mlir::cast<mlir::IntegerAttr>(padsAttr[0]).getInt();
+    int64_t padL   = mlir::cast<mlir::IntegerAttr>(padsAttr[1]).getInt();
+    int64_t strideH = mlir::cast<mlir::IntegerAttr>(stridesAttr[0]).getInt();
+    int64_t strideW = mlir::cast<mlir::IntegerAttr>(stridesAttr[1]).getInt();
+    int64_t dilH = mlir::cast<mlir::IntegerAttr>(dilsAttr[0]).getInt();
+    int64_t dilW = mlir::cast<mlir::IntegerAttr>(dilsAttr[1]).getInt();
+    int64_t H = inputTy.getDimSize(2);
+    int64_t W = inputTy.getDimSize(3);
+    int64_t flatKH = kH * kW;
+    int64_t denom = kH * kW;
+
+    auto zeroInit = [&]() -> mlir::Value {
+      if (auto ft = mlir::dyn_cast<mlir::FloatType>(elemTy))
+        return mlir::arith::ConstantOp::create(rewriter, loc,
+            mlir::FloatAttr::get(ft, 0.0));
+      auto it = mlir::cast<mlir::IntegerType>(elemTy);
+      return mlir::arith::ConstantOp::create(rewriter, loc,
+          mlir::IntegerAttr::get(it, 0));
+    };
+
+    emitLoopNestMemref(rewriter, loc, out.getResult(),
+        [&](llvm::ArrayRef<mlir::Value> outIdxs) {
+      auto n = outIdxs[0], c = outIdxs[1], oh = outIdxs[2], ow = outIdxs[3];
+
+      auto c0I = mlir::arith::ConstantIndexOp::create(rewriter, loc, 0);
+      auto c1I = mlir::arith::ConstantIndexOp::create(rewriter, loc, 1);
+      auto cFlatKH = mlir::arith::ConstantIndexOp::create(rewriter, loc, flatKH);
+      auto ckW = mlir::arith::ConstantIndexOp::create(rewriter, loc, kW);
+      auto dilHV  = mlir::arith::ConstantIndexOp::create(rewriter, loc, dilH);
+      auto dilWV  = mlir::arith::ConstantIndexOp::create(rewriter, loc, dilW);
+      auto padTopV = mlir::arith::ConstantIndexOp::create(rewriter, loc, padTop);
+      auto padLV   = mlir::arith::ConstantIndexOp::create(rewriter, loc, padL);
+      auto strideHV = mlir::arith::ConstantIndexOp::create(rewriter, loc, strideH);
+      auto strideWV = mlir::arith::ConstantIndexOp::create(rewriter, loc, strideW);
+      auto hUBV = mlir::arith::ConstantIndexOp::create(rewriter, loc, H);
+      auto wUBV = mlir::arith::ConstantIndexOp::create(rewriter, loc, W);
+      auto zeroV = zeroInit();
+
+      auto forOp = mlir::scf::ForOp::create(rewriter, loc,
+          c0I, cFlatKH, c1I, /*iterArgs=*/zeroV);
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&forOp.getBodyRegion().front());
+      auto i = forOp.getInductionVar();
+      auto curSum = forOp.getRegionIterArg(0);
+
+      auto kh = mlir::arith::DivUIOp::create(rewriter, loc, i, ckW);
+      auto kw = mlir::arith::RemUIOp::create(rewriter, loc, i, ckW);
+      auto ih = mlir::arith::AddIOp::create(rewriter, loc,
+                   mlir::arith::MulIOp::create(rewriter, loc, kh, dilHV),
+                   mlir::arith::MulIOp::create(rewriter, loc,
+                     mlir::arith::SubIOp::create(rewriter, loc, oh, padTopV),
+                     strideHV));
+      auto iw = mlir::arith::AddIOp::create(rewriter, loc,
+                   mlir::arith::MulIOp::create(rewriter, loc, kw, dilWV),
+                   mlir::arith::MulIOp::create(rewriter, loc,
+                     mlir::arith::SubIOp::create(rewriter, loc, ow, padLV),
+                     strideWV));
+
+      auto hOk = mlir::arith::AndIOp::create(rewriter, loc,
+                   mlir::arith::CmpIOp::create(rewriter, loc,
+                       mlir::arith::CmpIPredicate::sge, ih, c0I),
+                   mlir::arith::CmpIOp::create(rewriter, loc,
+                       mlir::arith::CmpIPredicate::slt, ih, hUBV));
+      auto wOk = mlir::arith::AndIOp::create(rewriter, loc,
+                   mlir::arith::CmpIOp::create(rewriter, loc,
+                       mlir::arith::CmpIPredicate::sge, iw, c0I),
+                   mlir::arith::CmpIOp::create(rewriter, loc,
+                       mlir::arith::CmpIPredicate::slt, iw, wUBV));
+      auto valid = mlir::arith::AndIOp::create(rewriter, loc, hOk, wOk);
+
+      mlir::SmallVector<mlir::Value> srcIdxs = {n, c, ih, iw};
+      auto val = mlir::memref::LoadOp::create(rewriter, loc, src, srcIdxs);
+      auto picked = mlir::arith::SelectOp::create(rewriter, loc,
+                       valid, val, zeroV);
+      mlir::Value newSum;
+      if (mlir::isa<mlir::FloatType>(elemTy))
+        newSum = mlir::arith::AddFOp::create(rewriter, loc, curSum, picked);
+      else
+        newSum = mlir::arith::AddIOp::create(rewriter, loc, curSum, picked);
+
+      rewriter.setInsertionPointToEnd(&forOp.getBodyRegion().front());
+      mlir::scf::YieldOp::create(rewriter, loc, newSum);
+
+      rewriter.setInsertionPointAfter(forOp);
+      auto finalSum = forOp.getResult(0);
+      if (auto ft = mlir::dyn_cast<mlir::FloatType>(elemTy)) {
+        auto dConst = mlir::arith::ConstantOp::create(rewriter, loc,
+            mlir::FloatAttr::get(ft, (double)denom));
+        auto avg = mlir::arith::DivFOp::create(rewriter, loc, finalSum, dConst);
+        mlir::memref::StoreOp::create(rewriter, loc, avg, out, outIdxs);
+      } else {
+        auto it = mlir::cast<mlir::IntegerType>(elemTy);
+        auto dConst = mlir::arith::ConstantOp::create(rewriter, loc,
+            mlir::IntegerAttr::get(it, denom));
+        auto avg = mlir::arith::DivSIOp::create(rewriter, loc, finalSum, dConst);
+        mlir::memref::StoreOp::create(rewriter, loc, avg, out, outIdxs);
+      }
+    });
+
+    rewriter.replaceOp(op, out.getResult());
+    return mlir::success();
+  }
+};
+
+// ========== BatchNormTensorOp: batch_norm_tensor → rank-4 循环 ==========
+// y = gamma[c] * (x - mean[c]) / sqrt(var[c] + epsilon) + beta[c]
+// 对每个 (n,c,h,w) 位置：load x + load gamma/mean/var/beta[c] → 计算 → store y。
+struct BatchNormTensorOpLowering
+    : public mlir::OpConversionPattern<mydialect::BatchNormTensorOp> {
+  using mlir::OpConversionPattern<
+      mydialect::BatchNormTensorOp>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mydialect::BatchNormTensorOp op,
+      mydialect::BatchNormTensorOp::Adaptor adaptor,
+      mlir::ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    const auto &tc = *getTypeConverter();
+    auto resTy = mlir::cast<mlir::MemRefType>(
+        tc.convertType(op.getOutput().getType()));
+    mlir::Value src = ensureMemref(adaptor.getInput(), tc, rewriter, loc);
+    mlir::Value gamma = ensureMemref(adaptor.getGamma(), tc, rewriter, loc);
+    mlir::Value beta  = ensureMemref(adaptor.getBeta(),  tc, rewriter, loc);
+    mlir::Value mean  = ensureMemref(adaptor.getMean(),  tc, rewriter, loc);
+    mlir::Value var   = ensureMemref(adaptor.getVar(),   tc, rewriter, loc);
+    auto out = allocMemrefLike(rewriter, loc, resTy, src);
+    mlir::Type elemTy = resTy.getElementType();
+    float eps = (float)op.getEpsilonAttr().getValueAsDouble();
+
+    emitLoopNestMemref(rewriter, loc, out.getResult(),
+        [&](llvm::ArrayRef<mlir::Value> idxs) {
+      auto x = mlir::memref::LoadOp::create(rewriter, loc, src, idxs);
+      auto c = idxs[1]; // 通道维
+      auto g = mlir::memref::LoadOp::create(rewriter, loc, gamma, c);
+      auto b = mlir::memref::LoadOp::create(rewriter, loc, beta,  c);
+      auto m = mlir::memref::LoadOp::create(rewriter, loc, mean,  c);
+      auto v = mlir::memref::LoadOp::create(rewriter, loc, var,   c);
+
+      mlir::Value xm, xmDiv, xmNorm, y;
+      if (auto ft = mlir::dyn_cast<mlir::FloatType>(elemTy)) {
+        auto epsV = mlir::arith::ConstantOp::create(rewriter, loc,
+                       mlir::FloatAttr::get(ft, eps));
+        auto one  = mlir::arith::ConstantOp::create(rewriter, loc,
+                       mlir::FloatAttr::get(ft, 1.0));
+        xm = mlir::arith::SubFOp::create(rewriter, loc, x, m);
+        auto varPlusEps = mlir::arith::AddFOp::create(rewriter, loc, v, epsV);
+        auto invStd = mlir::math::RsqrtOp::create(rewriter, loc, varPlusEps);
+        xmNorm = mlir::arith::MulFOp::create(rewriter, loc, xm, invStd);
+        y = mlir::arith::AddFOp::create(rewriter, loc,
+              mlir::arith::MulFOp::create(rewriter, loc, g, xmNorm), b);
+      } else {
+        // 整数：先 cast 到 f32 计算完再 cast 回
+        auto f32Ty = rewriter.getF32Type();
+        auto xf = mlir::arith::SIToFPOp::create(rewriter, loc, f32Ty, x);
+        auto mf = mlir::arith::SIToFPOp::create(rewriter, loc, f32Ty, m);
+        auto vf = mlir::arith::SIToFPOp::create(rewriter, loc, f32Ty, v);
+        auto gf = mlir::arith::SIToFPOp::create(rewriter, loc, f32Ty, g);
+        auto bf = mlir::arith::SIToFPOp::create(rewriter, loc, f32Ty, b);
+        auto epsV = mlir::arith::ConstantOp::create(rewriter, loc,
+                       mlir::FloatAttr::get(f32Ty, eps));
+        xm = mlir::arith::SubFOp::create(rewriter, loc, xf, mf);
+        auto varPlusEps = mlir::arith::AddFOp::create(rewriter, loc, vf, epsV);
+        auto invStd = mlir::math::RsqrtOp::create(rewriter, loc, varPlusEps);
+        xmNorm = mlir::arith::MulFOp::create(rewriter, loc, xm, invStd);
+        auto yf = mlir::arith::AddFOp::create(rewriter, loc,
+                      mlir::arith::MulFOp::create(rewriter, loc, gf, xmNorm), bf);
+        y = mlir::arith::FPToSIOp::create(rewriter, loc, elemTy, yf);
+      }
+      mlir::memref::StoreOp::create(rewriter, loc, y, out, idxs);
+    });
+
+    rewriter.replaceOp(op, out.getResult());
+    return mlir::success();
+  }
+};
+
 } // anonymous namespace
 
 namespace mydialect {
@@ -2002,6 +2416,11 @@ void populateMyDialectToLowerPatterns(mlir::RewritePatternSet &patterns,
 	ConcatTensorOpLowering,
 	Conv2dTensorOpLowering,
 	SoftmaxTensorOpLowering,
+	SigmoidTensorOpLowering,
+	TanhTensorOpLowering,
+	MaxPool2dTensorOpLowering,
+	AvgPool2dTensorOpLowering,
+	BatchNormTensorOpLowering,
 	LoopOpLowering,
 	TensorToScalarOpLowering,
 	ScalarToTensorOpLowering>(converter, patterns.getContext());
