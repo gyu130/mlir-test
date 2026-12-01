@@ -8,12 +8,17 @@
 //                   MLIR GPU 后端）
 #include "MyOptPass.h"
 #include "MyDialect.h"
+#include "pass.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -333,17 +338,80 @@ static void gpuLowerDevice(Region &region) {
   }
 }
 
+// NPU 路径：device_exec region 内所有 mydialect tensor op（add/mul/sub/div/
+// relu/identity/cmpi/reshape/transpose/matmul/conv/softmax/sigmoid/tanh/
+// maxpool/avgpool/batchnorm/concat/reduce_sum/reduce_max/exp）
+// → 全部 lower 成 memref + scf.for + linalg.generic。
+// 后续接真实 NPU 后端（昇腾/寒武纪/算能等）时，再把 scf.for/linalg 替换成
+// 算子库调用指令流。当前 "最小后端" 语义：先把 tensor op 拆掉，
+// 让 host 侧能看到裸 memref 循环便于 profile / debug / 后端接管。
+static void npuLowerDevice(DeviceExecOp dev) {
+  MLIRContext *ctx = dev.getContext();
+  // TypeConverter：MyTensorType → memref；其他类型 identity（同 MyDialectTypeConverter）
+  mlir::TypeConverter converter;
+  // LIFO：identity 先注册（兜底），具体规则后注册（先尝试）
+  converter.addConversion([](mlir::Type ty) { return ty; });
+  converter.addConversion([](mydialect::MyTensorType tensorTy) -> mlir::Type {
+    mlir::ArrayAttr shapeAttr = tensorTy.getShape();
+    mlir::Type elemTy = tensorTy.getElementType();
+    mlir::SmallVector<int64_t, 4> dims;
+    for (mlir::Attribute a : shapeAttr.getAsRange<mlir::IntegerAttr>())
+      dims.push_back(cast<mlir::IntegerAttr>(a).getInt());
+    return mlir::MemRefType::get(dims, elemTy);
+  });
+  // materialization：未被直接匹配的 cast 用 unrealized_conversion_cast 占位
+  converter.addSourceMaterialization(
+      [](mlir::OpBuilder &builder, mlir::Type resultType,
+         mlir::ValueRange inputs, mlir::Location loc) -> mlir::Value {
+        if (inputs.size() != 1) return nullptr;
+        return builder.create<mlir::UnrealizedConversionCastOp>(
+            loc, resultType, inputs[0]).getResult(0);
+      });
+  converter.addTargetMaterialization(
+      [](mlir::OpBuilder &builder, mlir::Type resultType,
+         mlir::ValueRange inputs, mlir::Location loc) -> mlir::Value {
+        if (inputs.size() != 1) return nullptr;
+        return builder.create<mlir::UnrealizedConversionCastOp>(
+            loc, resultType, inputs[0]).getResult(0);
+      });
+
+  RewritePatternSet patterns(ctx);
+  populateMyDialectToLowerPatterns(patterns, converter);
+
+  ConversionTarget target(*ctx);
+  target.addLegalDialect<func::FuncDialect, arith::ArithDialect,
+                         scf::SCFDialect, memref::MemRefDialect,
+                         math::MathDialect, linalg::LinalgDialect>();
+  target.addLegalOp<DeviceExecOp, DeviceYieldOp, DeviceAllocOp,
+                    DeviceCopyOp, DeviceWaitOp>();
+  // hw / loop / constant_tensor / fused_elementwise / print / tensor_to_scalar /
+  // scalar_to_tensor / loop_yield 等 mydialect op 在后续 pass 处理
+  target.addLegalDialect<MyDialect>();
+  // tensor op 全部 illegal → 触发 populateMyDialectToLowerPatterns 的 lowering
+  target.addIllegalOp<AddTensorOp, MulTensorOp, SubTensorOp, DivTensorOp,
+                      ReluTensorOp, IdentityTensorOp, CmpITensorOp,
+                      ReshapeTensorOp, TransposeTensorOp, MatMulTensorOp,
+                      Conv2dTensorOp, SoftmaxTensorOp, SigmoidTensorOp,
+                      TanhTensorOp, MaxPool2dTensorOp, AvgPool2dTensorOp,
+                      BatchNormTensorOp, ConcatTensorOp, ReduceSumTensorOp,
+                      ReduceMaxTensorOp, ExpTensorOp, ConstantTensorOp>();
+  target.addIllegalOp<mlir::UnrealizedConversionCastOp>();
+
+  (void)applyPartialConversion(dev.getOperation(), target, std::move(patterns));
+}
+
 static void lowerRegion(Region &region, bool inlineAll, bool gpuTarget,
-                        unsigned &count) {
+                        bool npuTarget, unsigned &count) {
   for (Block &block : region) {
     for (Operation &op : llvm::make_early_inc_range(block)) {
       if (auto dev = dyn_cast<DeviceExecOp>(&op)) {
         if (inlineAll) { inlineDevice(dev); ++count; }
         else if (gpuTarget) { gpuLowerDevice(dev->getRegion(0)); ++count; }
+        else if (npuTarget) { npuLowerDevice(dev); ++count; }
         continue;
       }
       for (Region &nested : op.getRegions())
-        lowerRegion(nested, inlineAll, gpuTarget, count);
+        lowerRegion(nested, inlineAll, gpuTarget, npuTarget, count);
     }
   }
 }
@@ -371,16 +439,18 @@ struct LowerDevicePass
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, memref::MemRefDialect,
-                    scf::SCFDialect, gpu::GPUDialect>();
+                    scf::SCFDialect, gpu::GPUDialect,
+                    math::MathDialect, linalg::LinalgDialect>();
   }
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
     bool inlineAll = target == "cpu";
     bool gpuTarget = target == "gpu";
+    bool npuTarget = target == "npu";
     unsigned count = 0;
     for (Region &r : module->getRegions())
-      lowerRegion(r, inlineAll, gpuTarget, count);
+      lowerRegion(r, inlineAll, gpuTarget, npuTarget, count);
     if (verbose)
       llvm::errs() << "[mydialect-lower-device] target=" << target
                    << ", processed " << count << " device_exec ops\n";

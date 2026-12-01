@@ -1080,8 +1080,9 @@ int main(int argc, char** argv) {
   // GPU 目标：kernel 生成必须在 LowerMyDialectPrint 之前（张量算子还在），
   // 且对外输出的是降级前的高层 IR（供 MLIR GPU 后端继续处理）
   bool gpuDeviceTarget = doPlaceDevice && deviceTarget.getValue() == "gpu";
+  bool npuDeviceTarget = doPlaceDevice && deviceTarget.getValue() == "npu";
   bool emitPreLLVMIR =
-      gpuDeviceTarget && (!emitMlir.empty() || !gpuAot.empty());
+      (gpuDeviceTarget || npuDeviceTarget) && (!emitMlir.empty() || !gpuAot.empty());
 
   if (!alreadyLLVM) {
   mlir::PassManager optPM(&ctx);
@@ -1105,10 +1106,13 @@ int main(int argc, char** argv) {
   // mydialect.device_exec region（形成 host ↔ device 流水线边界）
   if (doPlaceDevice)
     optPM.addPass(mydialect::createPlaceDevicePass());
-  // GPU 目标：在张量算子被 LowerMyDialectPrint 拆成 scf.for 之前，
+  // GPU/NPU 目标：在张量算子被 LowerMyDialectPrint 拆成 scf.for 之前，
   // 先把 device_exec region 内的算子替换成手写 gpu.launch kernel
+  // 或 NPU 风格的 memref+scf.for（最小 NPU 后端语义）
   if (gpuDeviceTarget)
     optPM.addPass(mydialect::createLowerDevicePass("gpu"));
+  else if (npuDeviceTarget)
+    optPM.addPass(mydialect::createLowerDevicePass("npu"));
   // LowerHwMulPass 必须在 LowerMyDialectPrint 之前：hw_mul 先 lower 成
   // arith.muli / llvm.intrinsic，然后 LowerMyDialectPrint 处理剩下的
   // tensor_to_scalar / scalar_to_tensor（SimpleCParser 生成的桥接 op）
@@ -1122,11 +1126,12 @@ int main(int argc, char** argv) {
     optPM.addPass(mydialect::createLinalgOptimizePass());
   optPM.addPass(mlir::createConvertLinalgToLoopsPass());
   // 边界落地：cpu 目标内联 device_exec（设备算子退回 host 执行）；
-  // gpu 目标在 kernel 生成后同样内联，让 gpu.launch 直接位于 func 内，
-  // 便于后续 --gpu-lower-to-nvvm-pipeline 之类的标准 GPU 后端处理
-  if (doPlaceDevice)
-    optPM.addPass(mydialect::createLowerDevicePass(
-        gpuDeviceTarget ? "cpu" : deviceTarget.getValue()));
+  // gpu/npu 目标在 kernel 生成后同样内联，让 gpu.launch 或 scf.for 直接
+  // 位于 func 内，便于后续 GPU/NPU 标准后端处理
+  if (doPlaceDevice) {
+    const char *finalTarget = "cpu";
+    optPM.addPass(mydialect::createLowerDevicePass(finalTarget));
+  }
   // 分块：兜底处理其余 lowering 产生的 elementwise scf.for 做 strip-mining
   // （linalg 生成的分块循环 step≠1，会被该 pass 跳过）
   if (doGraphOpts)
@@ -1209,11 +1214,13 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  // GPU 目标产物含 gpu.launch，无法由进程内 JIT 直接执行
-  if (gpuDeviceTarget) {
-    llvm::errs() << "[device-target=gpu] generated gpu.launch kernels; GPU IR "
-                    "cannot be JIT-executed on host, use --emit-mlir and feed "
-                    "it to a GPU backend\n";
+  // GPU/NPU 目标产物含 gpu.launch / scf.for + memref，无法由进程内 JIT 直接执行
+  if (gpuDeviceTarget || npuDeviceTarget) {
+    const char *backend = gpuDeviceTarget ? "gpu" : "npu";
+    llvm::errs() << "[device-target=" << backend
+                 << "] generated " << backend << " kernels; cannot be "
+                 << "JIT-executed on host, use --emit-mlir and feed it to a "
+                 << backend << " backend\n";
     return 0;
   }
 
