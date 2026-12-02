@@ -135,6 +135,26 @@ LogicalResult DeviceCopyOp::verify() {
 LogicalResult DeviceAllocOp::verify() {
   auto bufTy = dyn_cast<mlir::MemRefType>(getBuffer().getType());
   if (!bufTy) return emitOpError("result must be memref");
+  // memory_space 可选；设置时必须是已知存储层次
+  if (auto ms = getMemorySpaceAttr()) {
+    llvm::StringRef s = ms.getValue();
+    if (s != "ddr" && s != "l2" && s != "l1" && s != "ub" && s != "sram")
+      return emitOpError("invalid memory_space '")
+             << s << "' (expected one of ddr/l2/l1/ub/sram)";
+  }
+  return success();
+}
+
+// ---------------- NpuDmaCopyOp ----------------
+LogicalResult NpuDmaCopyOp::verify() {
+  auto srcTy = dyn_cast<mlir::MemRefType>(getSrc().getType());
+  auto dstTy = dyn_cast<mlir::MemRefType>(getDst().getType());
+  if (!srcTy) return emitOpError("src must be memref");
+  if (!dstTy) return emitOpError("dst must be memref");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("src/dst shape mismatch");
+  if (srcTy.getElementType() != dstTy.getElementType())
+    return emitOpError("src/dst element type mismatch");
   return success();
 }
 

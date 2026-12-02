@@ -19,9 +19,12 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
 
@@ -345,6 +348,110 @@ static void gpuLowerDevice(Region &region) {
 // 后续接真实 NPU 后端（昇腾/寒武纪/算能等）时，再把 scf.for/linalg 替换成
 // 算子库调用指令流。当前 "最小后端" 语义：先把 tensor op 拆掉，
 // 让 host 侧能看到裸 memref 循环便于 profile / debug / 后端接管。
+// 外部 runtime 符号声明：NPU 存储层次 / DMA 原语的 HAL 落地
+static func::FuncOp getOrCreateHalDecl(PatternRewriter &rewriter, Location loc,
+                                       ModuleOp module, llvm::StringRef sym,
+                                       FunctionType fnTy) {
+  if (auto existing = module.lookupSymbol<func::FuncOp>(sym)) {
+    if (existing.getFunctionType() != fnTy) return nullptr;
+    return existing;
+  }
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(module.getBody());
+  auto fn = rewriter.create<func::FuncOp>(loc, sym, fnTy);
+  fn.setPrivate();
+  return fn;
+}
+
+// device_alloc → memref.alloc（静态 shape；动态 shape 留给 runtime 路径）
+struct DeviceAllocToMemRefAlloc : OpRewritePattern<DeviceAllocOp> {
+  using OpRewritePattern<DeviceAllocOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(DeviceAllocOp op,
+                                PatternRewriter &rw) const override {
+    auto ty = dyn_cast<MemRefType>(op.getBuffer().getType());
+    if (!ty || !ty.hasStaticShape()) return failure();
+    rw.replaceOpWithNewOp<memref::AllocOp>(op, ty);
+    return success();
+  }
+};
+
+// device_copy → memref.copy（同步行为）
+struct DeviceCopyToMemRefCopy : OpRewritePattern<DeviceCopyOp> {
+  using OpRewritePattern<DeviceCopyOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(DeviceCopyOp op,
+                                PatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<memref::CopyOp>(op, op.getSrc(), op.getDst());
+    return success();
+  }
+};
+
+// device_wait → 删除（同步路径上无副作用）
+struct DeviceWaitErase : OpRewritePattern<DeviceWaitOp> {
+  using OpRewritePattern<DeviceWaitOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(DeviceWaitOp op,
+                                PatternRewriter &rw) const override {
+    rw.eraseOp(op);
+    return success();
+  }
+};
+
+// npu_dma_copy → func.call @mydialect.hal.dma_copy(src, dst) -> i64
+struct NpuDmaCopyToCall : OpRewritePattern<NpuDmaCopyOp> {
+  using OpRewritePattern<NpuDmaCopyOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(NpuDmaCopyOp op,
+                                PatternRewriter &rw) const override {
+    auto module = op->getParentOfType<ModuleOp>();
+    if (!module) return failure();
+    auto fnTy = FunctionType::get(op.getContext(),
+                                  {op.getSrc().getType(), op.getDst().getType()},
+                                  {rw.getI64Type()});
+    auto fn = getOrCreateHalDecl(rw, op.getLoc(), module,
+                                 "mydialect.hal.dma_copy", fnTy);
+    if (!fn) return op.emitError("mismatched declaration of "
+                                 "mydialect.hal.dma_copy");
+    auto call = func::CallOp::create(rw, op.getLoc(), fn,
+                                     ValueRange{op.getSrc(), op.getDst()});
+    rw.replaceOp(op, call->getResult(0));
+    return success();
+  }
+};
+
+// npu_dma_wait → func.call @mydialect.hal.dma_wait(token)
+struct NpuDmaWaitToCall : OpRewritePattern<NpuDmaWaitOp> {
+  using OpRewritePattern<NpuDmaWaitOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(NpuDmaWaitOp op,
+                                PatternRewriter &rw) const override {
+    auto module = op->getParentOfType<ModuleOp>();
+    if (!module) return failure();
+    auto fnTy = FunctionType::get(op.getContext(), {rw.getI64Type()}, {});
+    auto fn = getOrCreateHalDecl(rw, op.getLoc(), module,
+                                 "mydialect.hal.dma_wait", fnTy);
+    if (!fn) return op.emitError("mismatched declaration of "
+                                 "mydialect.hal.dma_wait");
+    func::CallOp::create(rw, op.getLoc(), fn, ValueRange{op.getToken()});
+    rw.eraseOp(op);
+    return success();
+  }
+};
+
+// npu_dma_barrier → func.call @mydialect.hal.dma_barrier()
+struct NpuDmaBarrierToCall : OpRewritePattern<NpuDmaBarrierOp> {
+  using OpRewritePattern<NpuDmaBarrierOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(NpuDmaBarrierOp op,
+                                PatternRewriter &rw) const override {
+    auto module = op->getParentOfType<ModuleOp>();
+    if (!module) return failure();
+    auto fnTy = FunctionType::get(op.getContext(), {}, {});
+    auto fn = getOrCreateHalDecl(rw, op.getLoc(), module,
+                                 "mydialect.hal.dma_barrier", fnTy);
+    if (!fn) return op.emitError("mismatched declaration of "
+                                 "mydialect.hal.dma_barrier");
+    func::CallOp::create(rw, op.getLoc(), fn, ValueRange{});
+    rw.eraseOp(op);
+    return success();
+  }
+};
+
 static void npuLowerDevice(DeviceExecOp dev) {
   MLIRContext *ctx = dev.getContext();
   // TypeConverter：MyTensorType → memref；其他类型 identity（同 MyDialectTypeConverter）
@@ -383,7 +490,8 @@ static void npuLowerDevice(DeviceExecOp dev) {
                          scf::SCFDialect, memref::MemRefDialect,
                          math::MathDialect, linalg::LinalgDialect>();
   target.addLegalOp<DeviceExecOp, DeviceYieldOp, DeviceAllocOp,
-                    DeviceCopyOp, DeviceWaitOp>();
+                    DeviceCopyOp, DeviceWaitOp, NpuDmaCopyOp,
+                    NpuDmaWaitOp, NpuDmaBarrierOp>();
   // hw / loop / constant_tensor / fused_elementwise / print / tensor_to_scalar /
   // scalar_to_tensor / loop_yield 等 mydialect op 在后续 pass 处理
   target.addLegalDialect<MyDialect>();
@@ -395,9 +503,28 @@ static void npuLowerDevice(DeviceExecOp dev) {
                       TanhTensorOp, MaxPool2dTensorOp, AvgPool2dTensorOp,
                       BatchNormTensorOp, ConcatTensorOp, ReduceSumTensorOp,
                       ReduceMaxTensorOp, ExpTensorOp, ConstantTensorOp>();
-  target.addIllegalOp<mlir::UnrealizedConversionCastOp>();
+  // 不把 UnrealizedConversionCastOp 标成 illegal：tensor↔memref 的桥接
+  // op（tensor_to_scalar/scalar_to_tensor）由后续 pass 处理，这里产生的
+  // materialization cast 需保留；npu 流水线会多次调用本 pass，若标 illegal
+  // 第二次调用将无法合法化这些遗留 cast。
 
   (void)applyPartialConversion(dev.getOperation(), target, std::move(patterns));
+
+  // 存储层次 / DMA 原语落地：device_alloc→memref.alloc、device_copy→memref.copy、
+  // npu_dma_* → HAL extern call。
+  // DeviceExecOp 不是 IsolatedFromAbove，不能对 region 直接跑 greedy，改为对
+  // 匹配到的 op 列表应用（driver 不需要 isolation）。
+  SmallVector<Operation *, 16> halOps;
+  dev->walk([&](Operation *op) {
+    if (isa<DeviceAllocOp, DeviceCopyOp, DeviceWaitOp, NpuDmaCopyOp,
+            NpuDmaWaitOp, NpuDmaBarrierOp>(op))
+      halOps.push_back(op);
+  });
+  RewritePatternSet halPatterns(ctx);
+  halPatterns.add<DeviceAllocToMemRefAlloc, DeviceCopyToMemRefCopy,
+                  DeviceWaitErase, NpuDmaCopyToCall, NpuDmaWaitToCall,
+                  NpuDmaBarrierToCall>(ctx);
+  (void)applyOpPatternsGreedily(halOps, std::move(halPatterns));
 }
 
 static void lowerRegion(Region &region, bool inlineAll, bool gpuTarget,
@@ -459,6 +586,189 @@ struct LowerDevicePass
 
 static PassRegistration<LowerDevicePass> regLowerDevice;
 
+// ============ NPU 存储层次 / 异步 DMA 规划 ============
+// 在 tensor op 已 lower 成 memref 之后运行，做三件事：
+//   1) 给 region 内 device_alloc 标注 memory_space：被 device_yield 返回的
+//      缓冲 → off-chip（ddr），其余 → on-chip（ub）；
+//   2) 把 region 内引用、但定义在 region 外的 memref 输入经 on-chip buffer
+//      + 异步 DMA 引入（boundary-dma）；
+//   3) 把同步 device_copy 改写为 npu_dma_copy（返回 token），在 dst 首次
+//      使用前插入 npu_dma_wait；若无明确使用者则在 region 末尾插 barrier。
+// 该 pass 产出的 device_alloc / npu_dma_* 由紧随其后的 lower-device(npu)
+// 统一落到 HAL extern call。
+struct NpuMemoryPlanPass
+    : public PassWrapper<NpuMemoryPlanPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NpuMemoryPlanPass)
+  NpuMemoryPlanPass() = default;
+  NpuMemoryPlanPass(const NpuMemoryPlanPass &other) : PassWrapper(other) {}
+
+  Option<std::string> onChipSpace{
+      *this, "on-chip-space", llvm::cl::desc("On-chip memory space name"),
+      llvm::cl::init("ub")};
+  Option<std::string> offChipSpace{
+      *this, "off-chip-space", llvm::cl::desc("Off-chip memory space name"),
+      llvm::cl::init("ddr")};
+  Option<bool> asyncDma{*this, "async-dma",
+                        llvm::cl::desc("Rewrite device_copy to async DMA"),
+                        llvm::cl::init(true)};
+  Option<bool> boundaryDma{
+      *this, "boundary-dma",
+      llvm::cl::desc("Stage external memrefs through on-chip DMA"),
+      llvm::cl::init(true)};
+
+  StringRef getArgument() const final { return "mydialect-npu-memory-plan"; }
+  StringRef getDescription() const final {
+    return "Plan NPU storage hierarchy and asynchronous DMA transfers";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, memref::MemRefDialect>();
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    module.walk([&](DeviceExecOp dev) {
+      if (!dev.getDevice().contains("npu"))
+        return;
+      planDevice(dev);
+    });
+  }
+
+private:
+  static bool isDevicePrimitive(Operation *op) {
+    return isa<DeviceAllocOp, DeviceYieldOp, DeviceCopyOp, DeviceWaitOp,
+               NpuDmaCopyOp, NpuDmaWaitOp, NpuDmaBarrierOp>(op);
+  }
+
+  // 1) memory_space 标注
+  static void annotateMemorySpace(Block &body, StringAttr onChip,
+                                  StringAttr offChip) {
+    llvm::DenseSet<Value> yielded;
+    if (auto yield = dyn_cast<DeviceYieldOp>(body.getTerminator()))
+      for (Value v : yield.getValues())
+        yielded.insert(v);
+    body.walk([&](DeviceAllocOp alloc) {
+      alloc->setAttr("memory_space",
+                     yielded.contains(alloc.getBuffer()) ? offChip : onChip);
+    });
+  }
+
+  // 2) 边界 DMA：region 外定义的 memref 输入经 on-chip buffer + 异步 DMA 引入
+  static void insertBoundaryDma(DeviceExecOp dev, Block &body,
+                                StringAttr onChip) {
+    Location loc = dev.getLoc();
+    llvm::DenseSet<Value> seen;
+    llvm::SmallVector<Value, 8> externVals;
+    dev->walk([&](Operation *op) {
+      if (isDevicePrimitive(op))
+        return;
+      for (Value v : op->getOperands()) {
+        if (!isa<MemRefType>(v.getType()))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (def && dev->isAncestor(def))
+          continue;
+        if (seen.insert(v).second)
+          externVals.push_back(v);
+      }
+    });
+
+    OpBuilder b(&body, body.begin());
+    for (Value v : externVals) {
+      // on-chip 临时 buffer（与输入同 type）
+      OperationState allocState(loc, DeviceAllocOp::getOperationName());
+      allocState.addTypes(v.getType());
+      allocState.addAttribute("device", dev.getDeviceAttr());
+      allocState.addAttribute("memory_space", onChip);
+      allocState.addOperands(ValueRange{});
+      Value buf = b.create(allocState)->getResult(0);
+
+      // 先把 region 内对原值的引用换成本地 buffer，再用原值建 DMA（src）
+      v.replaceUsesWithIf(buf, [&](OpOperand &use) {
+        return dev->isAncestor(use.getOwner());
+      });
+
+      OperationState dmaState(loc, NpuDmaCopyOp::getOperationName());
+      dmaState.addOperands(ValueRange{v, buf});
+      dmaState.addTypes(b.getI64Type());
+      Operation *dma = b.create(dmaState);
+
+      OperationState waitState(loc, NpuDmaWaitOp::getOperationName());
+      waitState.addOperands(ValueRange{dma->getResult(0)});
+      b.create(waitState);
+    }
+  }
+
+  // 3) 同步 copy → 异步 DMA + wait/barrier
+  static void lowerCopies(DeviceExecOp dev, Block &body) {
+    MLIRContext *ctx = dev.getContext();
+    llvm::SmallVector<DeviceCopyOp, 8> copies;
+    for (Operation &op : body)
+      if (auto c = dyn_cast<DeviceCopyOp>(&op))
+        copies.push_back(c);
+
+    bool needBarrier = false;
+    OpBuilder b(ctx);
+    for (DeviceCopyOp copy : copies) {
+      Location loc = copy.getLoc();
+      b.setInsertionPoint(copy);
+      OperationState dmaState(loc, NpuDmaCopyOp::getOperationName());
+      dmaState.addOperands(ValueRange{copy.getSrc(), copy.getDst()});
+      dmaState.addTypes(b.getI64Type());
+      Value token = b.create(dmaState)->getResult(0);
+
+      // 找到 dst 在 copy 之后最早的一层使用者（提升到 body 的直接子 op）
+      Operation *firstUse = nullptr;
+      for (Operation *user : copy.getDst().getUsers()) {
+        if (!dev->isAncestor(user))
+          continue;
+        Operation *top = user;
+        while (top->getBlock() != &body)
+          top = top->getParentOp();
+        if (top == copy || isa<NpuDmaCopyOp, NpuDmaWaitOp, NpuDmaBarrierOp,
+                                   DeviceCopyOp, DeviceWaitOp>(top))
+          continue;
+        if (!copy->isBeforeInBlock(top))
+          continue;
+        if (!firstUse || top->isBeforeInBlock(firstUse))
+          firstUse = top;
+      }
+
+      if (firstUse) {
+        b.setInsertionPoint(firstUse);
+        OperationState waitState(loc, NpuDmaWaitOp::getOperationName());
+        waitState.addOperands(ValueRange{token});
+        b.create(waitState);
+      } else {
+        needBarrier = true;
+      }
+      copy.erase();
+    }
+
+    if (needBarrier) {
+      b.setInsertionPoint(body.getTerminator());
+      OperationState barState(dev.getLoc(),
+                              NpuDmaBarrierOp::getOperationName());
+      barState.addAttribute("scope", StringAttr::get(ctx, "npu"));
+      b.create(barState);
+    }
+  }
+
+  void planDevice(DeviceExecOp dev) {
+    MLIRContext *ctx = dev.getContext();
+    Block &body = dev.getBody().front();
+    StringAttr onChip = StringAttr::get(ctx, onChipSpace);
+    StringAttr offChip = StringAttr::get(ctx, offChipSpace);
+    annotateMemorySpace(body, onChip, offChip);
+    if (boundaryDma)
+      insertBoundaryDma(dev, body, onChip);
+    if (asyncDma)
+      lowerCopies(dev, body);
+  }
+};
+
+static PassRegistration<NpuMemoryPlanPass> regNpuMemoryPlan;
+
 } // anonymous namespace
 
 std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target,
@@ -467,5 +777,9 @@ std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target,
   pass->target = std::move(target);
   pass->verbose = verbose;
   return pass;
+}
+
+std::unique_ptr<mlir::Pass> createNpuMemoryPlanPass() {
+  return std::make_unique<NpuMemoryPlanPass>();
 }
 } // namespace mydialect

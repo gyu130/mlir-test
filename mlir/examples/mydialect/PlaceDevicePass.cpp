@@ -221,7 +221,9 @@ static PassRegistration<PlaceDevicePass> regPlaceDevice;
 
 } // anonymous namespace
 
-std::unique_ptr<mlir::Pass> createPlaceDevicePass() {
-  return std::make_unique<PlaceDevicePass>();
+std::unique_ptr<mlir::Pass> createPlaceDevicePass(std::string deviceName) {
+  auto pass = std::make_unique<PlaceDevicePass>();
+  pass->deviceName = std::move(deviceName);
+  return pass;
 }
 } // namespace mydialect

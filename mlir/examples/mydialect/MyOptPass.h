@@ -26,11 +26,14 @@ std::unique_ptr<mlir::Pass> createParallelPass();
 std::unique_ptr<mlir::Pass> createSchedulePass();
 // --mydialect-place-device：以 hw_mul 为种子做 device placement，
 // 把设备子图包进 mydialect.device_exec region
-std::unique_ptr<mlir::Pass> createPlaceDevicePass();
+std::unique_ptr<mlir::Pass> createPlaceDevicePass(std::string deviceName = "hw");
 // --mydialect-lower-device：按 target 落地 device_exec 边界
 // （target=cpu 内联 region，其它值保留边界）
 std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target = "cpu",
                                                   bool verbose = false);
+// --mydialect-npu-memory-plan：为 npu device_exec region 规划存储层次
+// （on-chip/off-chip memory_space）并把同步 device_copy 改写为异步 DMA
+std::unique_ptr<mlir::Pass> createNpuMemoryPlanPass();
 // --mydialect-layout-propagation：把布局转换提升出 elementwise 算子并复合
 std::unique_ptr<mlir::Pass> createLayoutPropagationPass();
 } // namespace mydialect

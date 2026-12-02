@@ -197,12 +197,41 @@ def DeviceWaitOp : Op<MyDialect, "device_wait"> {
 
 // 设备 buffer 分配：在指定 device 上分配 memref（返回 memref）。
 // 动态 shape 时 sizes 为 Variadic<i32>；静态 shape 时 sizes 可为空。
+// memory_space 描述缓冲位于哪一层存储：ddr（片外）/ l2 / l1 / ub / sram
+// （片上）。缺省（未设置）视为 ddr。NPU 后端据此决定分配与搬运策略。
 def DeviceAllocOp : Op<MyDialect, "device_alloc"> {
-  let summary = "Allocate a buffer on a device";
-  let arguments = (ins StrAttr:$device, Variadic<I32>:$sizes);
+  let summary = "Allocate a buffer on a device (optionally in a memory space)";
+  let arguments = (ins StrAttr:$device, Variadic<I32>:$sizes,
+                       OptionalAttr<StrAttr>:$memory_space);
   let results = (outs AnyMemRef:$buffer);
   let hasVerifier = 1;
   let assemblyFormat = "$device $sizes attr-dict `:` type($buffer)";
+}
+
+// ============ NPU 存储层次 / 异步 DMA 原语 ============
+// npu_dma_copy：异步 DMA 拷贝（src→dst，通常是 ddr↔片上 buffer）。
+// 立即返回一个 i64 token；在读取 dst 前必须用 npu_dma_wait 等待该 token，
+// 或在设备范围内用 npu_dma_barrier 统一同步。token 的 i64 只作不透明句柄。
+def NpuDmaCopyOp : Op<MyDialect, "npu_dma_copy"> {
+  let summary = "Asynchronous DMA copy for NPU storage hierarchy";
+  let arguments = (ins AnyMemRef:$src, AnyMemRef:$dst);
+  let results = (outs I64:$token);
+  let hasVerifier = 1;
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `->` type($dst)";
+}
+
+// npu_dma_wait：等待指定 DMA token 完成。
+def NpuDmaWaitOp : Op<MyDialect, "npu_dma_wait"> {
+  let summary = "Wait for a specific NPU DMA transfer to complete";
+  let arguments = (ins I64:$token);
+  let assemblyFormat = "$token attr-dict";
+}
+
+// npu_dma_barrier：等待某作用域（如 "npu" / "npu:core0"）内所有未完成 DMA。
+def NpuDmaBarrierOp : Op<MyDialect, "npu_dma_barrier"> {
+  let summary = "Barrier for all outstanding NPU DMA transfers in a scope";
+  let arguments = (ins StrAttr:$scope);
+  let assemblyFormat = "$scope attr-dict";
 }
 
 #endif // MYDIALECT_HWOPS_TD

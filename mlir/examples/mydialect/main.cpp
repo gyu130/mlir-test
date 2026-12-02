@@ -1105,14 +1105,20 @@ int main(int argc, char** argv) {
   // 异构部署：hw_mul 仍存在时先做 device placement，把设备子图包进
   // mydialect.device_exec region（形成 host ↔ device 流水线边界）
   if (doPlaceDevice)
-    optPM.addPass(mydialect::createPlaceDevicePass());
+    optPM.addPass(mydialect::createPlaceDevicePass(npuDeviceTarget ? "npu"
+                                                                   : "hw"));
   // GPU/NPU 目标：在张量算子被 LowerMyDialectPrint 拆成 scf.for 之前，
   // 先把 device_exec region 内的算子替换成手写 gpu.launch kernel
   // 或 NPU 风格的 memref+scf.for（最小 NPU 后端语义）
   if (gpuDeviceTarget)
     optPM.addPass(mydialect::createLowerDevicePass("gpu"));
-  else if (npuDeviceTarget)
+  else if (npuDeviceTarget) {
+    // NPU 三段式：先拆 tensor op 为 memref/linalg；再做存储层次规划与
+    // 异步 DMA 改写；最后把 device_alloc / npu_dma_* 落到 HAL extern call。
     optPM.addPass(mydialect::createLowerDevicePass("npu"));
+    optPM.addPass(mydialect::createNpuMemoryPlanPass());
+    optPM.addPass(mydialect::createLowerDevicePass("npu"));
+  }
   // LowerHwMulPass 必须在 LowerMyDialectPrint 之前：hw_mul 先 lower 成
   // arith.muli / llvm.intrinsic，然后 LowerMyDialectPrint 处理剩下的
   // tensor_to_scalar / scalar_to_tensor（SimpleCParser 生成的桥接 op）
