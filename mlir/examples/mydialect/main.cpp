@@ -9,6 +9,7 @@
 #include "JitCache.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -21,6 +22,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
 #include "mlir/ExecutionEngine/OptUtils.h"
@@ -30,6 +32,11 @@
 #include "mlir/Transforms/Passes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/ArithToEmitC/ArithToEmitCPass.h"
+#include "mlir/Conversion/SCFToEmitC/SCFToEmitC.h"
+#include "mlir/Conversion/MemRefToEmitC/MemRefToEmitCPass.h"
+#include "mlir/Conversion/FuncToEmitC/FuncToEmitCPass.h"
+#include "mlir/Target/Cpp/CppEmitter.h"
 #include "mlir/Conversion/ComplexToLLVM/ComplexToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
@@ -820,6 +827,13 @@ static llvm::cl::opt<std::string> emitMlir(
     llvm::cl::value_desc("filename"),
     llvm::cl::init(""));
 
+static llvm::cl::opt<std::string> emitC(
+    "emit-c",
+    llvm::cl::desc("Emit C++ source for the lowered NPU IR "
+                   "(requires --device-target=npu)"),
+    llvm::cl::value_desc("filename"),
+    llvm::cl::init(""));
+
 // GPU AOT：本机编译，产物拿到带 NVIDIA GPU 的机器上运行。
 // 产出 <dir>/<entry>_gpu（ELF，fatbin 内同时含 cubin 与 PTX）。
 static llvm::cl::opt<std::string> gpuAot(
@@ -851,6 +865,177 @@ static llvm::cl::list<std::string> jitMlirFiles(
   llvm::cl::value_desc("xxx.mlir"),
   llvm::cl::CommaSeparated);
 
+
+// ============ --emit-c：产物依赖的 runtime/HAL 占位声明 ============
+// translateToCpp 只输出 IR 内定义/调用的内容；print、DMA 等外部符号来自
+// runtime/HAL。为了让生成的 C++ 能独立编译，扫描 emitc.call_opaque 收集
+// 「被调用但未定义」的符号，生成：
+//   <stem>_hal.h   —— extern "C" 声明
+//   <stem>_hal.cpp —— 弱符号占位实现（链接真实 runtime 时被强符号覆盖）
+namespace {
+
+static bool emitcTypeToC(mlir::Type ty, std::string &out) {
+  if (ty.isIndex()) {
+    out = "size_t";
+    return true;
+  }
+  if (auto it = llvm::dyn_cast<mlir::IntegerType>(ty)) {
+    unsigned w = it.getWidth();
+    if (w == 1) {
+      out = "bool";
+      return true;
+    }
+    if (w == 8 || w == 16 || w == 32 || w == 64) {
+      out = (it.isUnsigned() ? "uint" : "int") + std::to_string(w) + "_t";
+      return true;
+    }
+    return false;
+  }
+  if (ty.isF32()) {
+    out = "float";
+    return true;
+  }
+  if (ty.isF64()) {
+    out = "double";
+    return true;
+  }
+  if (auto pt = llvm::dyn_cast<mlir::emitc::PointerType>(ty)) {
+    std::string pointee;
+    if (!emitcTypeToC(pt.getPointee(), pointee))
+      return false;
+    out = pointee + "*";
+    return true;
+  }
+  if (auto ot = llvm::dyn_cast<mlir::emitc::OpaqueType>(ty)) {
+    out = ot.getValue().str();
+    return true;
+  }
+  return false;
+}
+
+struct EmitCExternal {
+  std::string ret;
+  std::string name;
+  std::vector<std::string> paramC;
+  std::vector<mlir::Type> paramTy;
+};
+
+// 收集模块中「被 emitc.call_opaque 调用、但模块内没有定义」的外部符号
+static std::vector<EmitCExternal> collectEmitCExternals(mlir::ModuleOp module) {
+  llvm::StringSet<> defined;
+  module.walk([&](mlir::Operation *op) {
+    // 只采集带 sym_name 的符号操作（避免对普通 op 触发断言）
+    if (auto nameAttr = op->getAttrOfType<mlir::StringAttr>(
+            mlir::SymbolTable::getSymbolAttrName()))
+      defined.insert(nameAttr.getValue());
+  });
+  std::vector<EmitCExternal> out;
+  llvm::StringSet<> seen;
+  module.walk([&](mlir::emitc::CallOpaqueOp call) {
+    llvm::StringRef callee = call.getCallee();
+    if (callee.empty() || defined.contains(callee) ||
+        !seen.insert(callee).second)
+      return;
+    EmitCExternal d;
+    d.name = callee.str();
+    if (call.getNumResults() == 0) {
+      d.ret = "void";
+    } else if (call.getNumResults() == 1) {
+      if (!emitcTypeToC(call.getResult(0).getType(), d.ret))
+        return;
+    } else {
+      return; // 多返回值无法用普通 C 函数声明
+    }
+    for (mlir::Type ty : call.getOperandTypes()) {
+      std::string c;
+      if (!emitcTypeToC(ty, c))
+        return;
+      d.paramC.push_back(std::move(c));
+      d.paramTy.push_back(ty);
+    }
+    out.push_back(std::move(d));
+  });
+  return out;
+}
+
+static bool writeEmitCSupportFiles(llvm::StringRef cppPath,
+                                   llvm::ArrayRef<EmitCExternal> decls,
+                                   std::string &headerName) {
+  if (decls.empty())
+    return true;
+  llvm::SmallString<256> dir(llvm::sys::path::parent_path(cppPath));
+  llvm::SmallString<256> stem(llvm::sys::path::stem(cppPath));
+  headerName = (stem + "_hal.h").str();
+  llvm::SmallString<256> headerPath(dir);
+  llvm::sys::path::append(headerPath, headerName);
+  llvm::SmallString<256> implPath(dir);
+  llvm::sys::path::append(implPath, (stem + "_hal.cpp").str());
+
+  std::error_code ec;
+  llvm::raw_fd_ostream h(headerPath, ec);
+  if (ec) {
+    llvm::errs() << "cannot open " << headerPath << ": " << ec.message()
+                 << "\n";
+    return false;
+  }
+  h << "// Auto-generated by mydriver --emit-c: placeholder runtime/HAL "
+       "declarations.\n"
+       "// Replace with the vendor runtime/HAL header when linking for real.\n"
+       "#pragma once\n#include <cstdint>\n#include <cstddef>\n\nextern \"C\" {\n";
+  for (const EmitCExternal &d : decls) {
+    h << "  " << d.ret << " " << d.name << "(";
+    for (unsigned i = 0; i != d.paramC.size(); ++i) {
+      if (i)
+        h << ", ";
+      h << d.paramC[i];
+    }
+    h << ");\n";
+  }
+  h << "}\n";
+  h.close();
+
+  llvm::raw_fd_ostream c(implPath, ec);
+  if (ec) {
+    llvm::errs() << "cannot open " << implPath << ": " << ec.message() << "\n";
+    return false;
+  }
+  c << "// Auto-generated by mydriver --emit-c: weak placeholder "
+       "implementations.\n"
+       "// Link the real runtime/HAL to override these weak symbols.\n"
+       "#include \""
+    << headerName << "\"\n#include <cstdio>\n\nextern \"C\" {\n";
+  for (const EmitCExternal &d : decls) {
+    c << "__attribute__((weak)) " << d.ret << " " << d.name << "(";
+    for (unsigned i = 0; i != d.paramC.size(); ++i) {
+      if (i)
+        c << ", ";
+      c << d.paramC[i] << " a" << i;
+    }
+    c << ") {\n";
+    if (d.name.find("print") != std::string::npos && d.paramC.size() == 1) {
+      // print 系列给出可见输出，便于端到端验证
+      mlir::Type ty = d.paramTy[0];
+      if (ty.isInteger(32))
+        c << "  std::printf(\"%d\\n\", (int)a0);\n";
+      else if (ty.isInteger(64))
+        c << "  std::printf(\"%lld\\n\", (long long)a0);\n";
+      else if (ty.isF32() || ty.isF64())
+        c << "  std::printf(\"%g\\n\", (double)a0);\n";
+      else
+        c << "  std::printf(\"%p\\n\", (const void*)a0);\n";
+    } else {
+      for (unsigned i = 0; i != d.paramC.size(); ++i)
+        c << "  (void)a" << i << ";\n";
+      if (d.ret != "void")
+        c << "  return 0;\n";
+    }
+    c << "}\n";
+  }
+  c << "}\n";
+  return true;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv);
@@ -1081,8 +1266,14 @@ int main(int argc, char** argv) {
   // 且对外输出的是降级前的高层 IR（供 MLIR GPU 后端继续处理）
   bool gpuDeviceTarget = doPlaceDevice && deviceTarget.getValue() == "gpu";
   bool npuDeviceTarget = doPlaceDevice && deviceTarget.getValue() == "npu";
+  bool emitCRequested = !emitC.empty();
+  if (emitCRequested && !npuDeviceTarget) {
+    llvm::errs() << "--emit-c currently requires --device-target=npu\n";
+    return 1;
+  }
   bool emitPreLLVMIR =
-      (gpuDeviceTarget || npuDeviceTarget) && (!emitMlir.empty() || !gpuAot.empty());
+      (gpuDeviceTarget || npuDeviceTarget) &&
+      (!emitMlir.empty() || !gpuAot.empty() || emitCRequested);
 
   if (!alreadyLLVM) {
   mlir::PassManager optPM(&ctx);
@@ -1144,7 +1335,7 @@ int main(int argc, char** argv) {
     optPM.addPass(mydialect::createTilePass());
   // 并行化：tile 之后把最外层分块循环提升为 scf.forall
   // （含外部调用的循环如 print 保持串行；scf.forall 由 SCFToControlFlow 串行展开）
-  if (doParallel)
+  if (doParallel && !emitCRequested)
     optPM.addPass(mydialect::createParallelPass());
   // affine → std：affine.min（分块边界）在 convert-to-llvm 前必须降级，
   // 否则会残留 index 类型的 unrealized_conversion_cast
@@ -1161,9 +1352,31 @@ int main(int argc, char** argv) {
     optPM.addPass(mlir::createSCFToControlFlowPass());
     // cf -> llvm 等方言到 LLVM 的转换
     optPM.addPass(mlir::createConvertToLLVMPass());
+  } else if (emitCRequested) {
+    // EmitC 路径：MLIR → EmitC dialect → C++ 源码。
+    // 适用于没有 LLVM target backend 的 NPU：生成可编译的 C++，
+    // 由厂商工具链（ascendc/bangc/rknn 等）或 clang 编译链接。
+    optPM.addPass(mlir::createSCFToEmitC());
+    optPM.addPass(mlir::createConvertArithToEmitC());
+    optPM.addPass(mlir::createConvertMemRefToEmitC());
+    optPM.addPass(mydialect::createNpuEmitCPrepPass());
+    optPM.addPass(mlir::createConvertFuncToEmitC());
   }
 
   if (mlir::failed(optPM.run(module.get()))) {
+    if (emitCRequested) {
+      // memref-to-emitc 目前无法合法化 rank-0 memref 的 load/store，给出明确提示
+      bool rank0 = false;
+      module->walk([&](mlir::Operation *op) {
+        if (auto ld = llvm::dyn_cast<mlir::memref::LoadOp>(op))
+          rank0 |= ld.getMemRefType().getRank() == 0;
+        else if (auto st = llvm::dyn_cast<mlir::memref::StoreOp>(op))
+          rank0 |= st.getMemRefType().getRank() == 0;
+      });
+      if (rank0)
+        llvm::errs() << "[emit-c] rank-0 memref load/store is not supported by "
+                        "memref-to-emitc; use rank>=1 tensors\n";
+    }
     llvm::errs() << "Lowering to LLVM dialect failed\n";
     return 1;
   }
@@ -1201,6 +1414,34 @@ int main(int argc, char** argv) {
     llvm::outs() << "[gpu-aot] executable → " << *exeOrErr << "\n"
                  << "[gpu-aot] copy it to a machine with an NVIDIA GPU + "
                     "driver (libcuda.so.1) and run it directly\n";
+    return 0;
+  }
+
+  // ===== 输出 C++（--emit-c，NPU 目标）=====
+  if (emitCRequested) {
+    // 先补齐 runtime/HAL 外部符号的占位声明与实现
+    std::string halHeader;
+    auto externals = collectEmitCExternals(module.get());
+    if (!writeEmitCSupportFiles(emitC, externals, halHeader))
+      return 1;
+    if (!halHeader.empty())
+      llvm::errs() << "[emit-c] wrote " << halHeader << " and its _hal.cpp\n";
+
+    std::error_code ec;
+    llvm::raw_fd_ostream os(emitC, ec);
+    if (ec) {
+      llvm::errs() << "cannot open " << emitC << ": " << ec.message() << "\n";
+      return 1;
+    }
+    os << "// Auto-generated by mydriver --emit-c (NPU target).\n";
+    if (!halHeader.empty())
+      os << "#include \"" << halHeader << "\"\n";
+    if (mlir::failed(mlir::emitc::translateToCpp(module.get(), os))) {
+      llvm::errs() << "[emit-c] EmitC → C++ translation failed\n";
+      return 1;
+    }
+    os << "\n";
+    llvm::errs() << "[emit-c] wrote " << emitC << "\n";
     return 0;
   }
 

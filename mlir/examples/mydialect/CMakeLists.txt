@@ -104,6 +104,7 @@ target_link_libraries(MyDialectLib
     MLIRGPUDialect
     MLIRGPUTransforms
     MLIRGPUUtils
+    MLIREmitCDialect
 )
 
 
@@ -146,6 +147,12 @@ target_link_libraries(mydriver
     MLIRLinalgTransforms
     MLIRBuiltinToLLVMIRTranslation
     MLIRAffineToStandard
+    MLIREmitCDialect
+    MLIRSCFToEmitC
+    MLIRArithToEmitC
+    MLIRMemRefToEmitC
+    MLIRFuncToEmitC
+    MLIRTargetCpp
     LLVMX86AsmParser
 )
 

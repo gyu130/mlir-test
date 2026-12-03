@@ -10,14 +10,17 @@
 #include "MyDialect.h"
 #include "pass.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Pass/Pass.h"
@@ -27,6 +30,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
+#include <algorithm>
 
 using namespace mlir;
 
@@ -769,6 +773,190 @@ private:
 
 static PassRegistration<NpuMemoryPlanPass> regNpuMemoryPlan;
 
+// ============ EmitC 前置整理 ============
+// npu 走 EmitC 时的标准 pass 序列：
+//   scf→emitc, arith→emitc, memref→emitc, [本 pass], func→emitc
+// 本 pass 补齐标准 pass 覆盖不到的两处：
+//   1) HAL extern call（func.call @mydialect.hal.*，带 memref 操作数）：
+//      emitc.call 不接受 memref，改写为 emitc.call_opaque；memref 操作数
+//      取首元素指针（subscript + address_of），符号点号改下划线；
+//   2) 清理 dialect conversion 遗留的 unrealized_conversion_cast：
+//      ptr→array（alloc 结果）、size_t↔index、以及死 cast。
+struct NpuEmitCPrepPass
+    : public PassWrapper<NpuEmitCPrepPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NpuEmitCPrepPass)
+  NpuEmitCPrepPass() = default;
+  NpuEmitCPrepPass(const NpuEmitCPrepPass &other) : PassWrapper(other) {}
+
+  StringRef getArgument() const final { return "mydialect-npu-emitc-prep"; }
+  StringRef getDescription() const final {
+    return "Prepare NPU IR for EmitC: lower HAL calls and clean cast ops";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<emitc::EmitCDialect, func::FuncDialect>();
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    // EmitC/C++ 无法表达 memref 函数签名（C 侧需要指针 ABI），提前给出明确诊断
+    if (hasMemRefFuncArgs(module)) {
+      module.emitError("--emit-c: memref function arguments are not supported "
+                       "yet (pointer ABI conversion not implemented)");
+      signalPassFailure();
+      return;
+    }
+    if (!lowerHalCalls(module) || !lowerLLVMCalls(module)) {
+      signalPassFailure();
+      return;
+    }
+    eraseHalDecls(module);
+    cleanupCasts(module);
+  }
+
+private:
+  static bool hasMemRefFuncArgs(ModuleOp module) {
+    bool found = false;
+    module.walk([&](func::FuncOp fn) {
+      if (found)
+        return;
+      for (BlockArgument arg : fn.getArguments()) {
+        if (isa<MemRefType>(arg.getType())) {
+          found = true;
+          return;
+        }
+      }
+    });
+    return found;
+  }
+
+  // emitc.array → 首元素指针（ptr<element>）
+  static Value arrayToPtr(OpBuilder &b, Location loc, Value arrayVal) {
+    auto arrTy = dyn_cast<emitc::ArrayType>(arrayVal.getType());
+    if (!arrTy || arrTy.getRank() == 0)
+      return Value();
+    Value zero = emitc::ConstantOp::create(b, loc, b.getIndexType(),
+                                           b.getIndexAttr(0));
+    SmallVector<Value> zeros(arrTy.getRank(), zero);
+    auto sub = emitc::SubscriptOp::create(
+        b, loc, cast<TypedValue<emitc::ArrayType>>(arrayVal), ValueRange(zeros));
+    return emitc::AddressOfOp::create(
+        b, loc, emitc::PointerType::get(arrTy.getElementType()), sub);
+  }
+
+  static bool lowerHalCalls(ModuleOp module) {
+    SmallVector<func::CallOp> calls;
+    module.walk([&](func::CallOp c) {
+      if (c.getCallee().starts_with("mydialect.hal."))
+        calls.push_back(c);
+    });
+    for (func::CallOp call : calls) {
+      OpBuilder b(call);
+      SmallVector<Value> args;
+      bool ok = true;
+      for (Value operand : call.getOperands()) {
+        Value v = operand;
+        if (isa<MemRefType>(v.getType())) {
+          auto cast = v.getDefiningOp<UnrealizedConversionCastOp>();
+          if (!cast || cast.getInputs().size() != 1) {
+            ok = false;
+            break;
+          }
+          v = arrayToPtr(b, call.getLoc(), cast.getInputs()[0]);
+          if (!v) {
+            ok = false;
+            break;
+          }
+        }
+        args.push_back(v);
+      }
+      if (!ok) {
+        call.emitError("cannot lower HAL call to EmitC (unsupported memref)");
+        return false;
+      }
+      std::string name = call.getCallee().str();
+      std::replace(name.begin(), name.end(), '.', '_');
+      auto opaque = emitc::CallOpaqueOp::create(
+          b, call.getLoc(), call->getResultTypes(), b.getStringAttr(name), args);
+      call.replaceAllUsesWith(opaque.getResults());
+      call.erase();
+    }
+    return true;
+  }
+
+  static bool lowerLLVMCalls(ModuleOp module) {
+    // print 等 runtime 调用由 LowerMyDialectPrint 发成 llvm.call；EmitC 无法
+    // 翻译 LLVM 方言，这里把它们改写为 emitc.call_opaque 并删除 llvm.func 声明。
+    SmallVector<LLVM::CallOp, 8> calls;
+    module.walk([&](LLVM::CallOp c) { calls.push_back(c); });
+    for (LLVM::CallOp call : calls) {
+      auto callee = call.getCallee();
+      if (!callee || !call->getResultTypes().empty())
+        return false;
+      for (Value v : call.getOperands()) {
+        Type ty = v.getType();
+        if (!isa<IntegerType, FloatType, IndexType>(ty) &&
+            ty.getDialect().getNamespace() != "emitc")
+          return false;
+      }
+      OpBuilder b(call);
+      emitc::CallOpaqueOp::create(b, call.getLoc(), TypeRange{},
+                                  b.getStringAttr(callee->str()),
+                                  ValueRange(call.getOperands()));
+      call.erase();
+    }
+    SmallVector<LLVM::LLVMFuncOp, 8> fns;
+    module.walk([&](LLVM::LLVMFuncOp fn) {
+      if (fn.getName().starts_with("my_runtime_"))
+        fns.push_back(fn);
+    });
+    for (LLVM::LLVMFuncOp fn : fns)
+      fn.erase();
+    return true;
+  }
+
+  static void eraseHalDecls(ModuleOp module) {
+    SmallVector<func::FuncOp> decls;
+    module.walk([&](func::FuncOp fn) {
+      if (fn.getName().starts_with("mydialect.hal."))
+        decls.push_back(fn);
+    });
+    for (func::FuncOp fn : decls)
+      fn.erase();
+  }
+
+  // 消解 unrealized_conversion_cast：仅在所有使用者都是 emitc.subscript
+  // （容器或下标操作数）时可安全替换；否则保留交给翻译阶段报错。
+  static void cleanupCasts(ModuleOp module) {
+    SmallVector<UnrealizedConversionCastOp> casts;
+    module.walk([&](UnrealizedConversionCastOp c) { casts.push_back(c); });
+    for (UnrealizedConversionCastOp c : casts) {
+      if (c->use_empty()) {
+        c.erase();
+        continue;
+      }
+      if (c.getInputs()[0].getType() == c.getOutputs()[0].getType()) {
+        c.getOutputs()[0].replaceAllUsesWith(c.getInputs()[0]);
+        c.erase();
+        continue;
+      }
+      bool allOk = true;
+      for (OpOperand &use :
+           llvm::make_early_inc_range(c.getOutputs()[0].getUses())) {
+        auto sub = dyn_cast<emitc::SubscriptOp>(use.getOwner());
+        if (!sub) {
+          allOk = false;
+          break;
+        }
+        sub->setOperand(use.getOperandNumber(), c.getInputs()[0]);
+      }
+      if (allOk)
+        c.erase();
+    }
+  }
+};
+
+static PassRegistration<NpuEmitCPrepPass> regNpuEmitCPrep;
+
 } // anonymous namespace
 
 std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target,
@@ -781,5 +969,9 @@ std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target,
 
 std::unique_ptr<mlir::Pass> createNpuMemoryPlanPass() {
   return std::make_unique<NpuMemoryPlanPass>();
+}
+
+std::unique_ptr<mlir::Pass> createNpuEmitCPrepPass() {
+  return std::make_unique<NpuEmitCPrepPass>();
 }
 } // namespace mydialect

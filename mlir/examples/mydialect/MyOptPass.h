@@ -34,6 +34,8 @@ std::unique_ptr<mlir::Pass> createLowerDevicePass(std::string target = "cpu",
 // --mydialect-npu-memory-plan：为 npu device_exec region 规划存储层次
 // （on-chip/off-chip memory_space）并把同步 device_copy 改写为异步 DMA
 std::unique_ptr<mlir::Pass> createNpuMemoryPlanPass();
+// --mydialect-npu-emitc-prep：npu→EmitC 前置整理（HAL call 改写 + cast 清理）
+std::unique_ptr<mlir::Pass> createNpuEmitCPrepPass();
 // --mydialect-layout-propagation：把布局转换提升出 elementwise 算子并复合
 std::unique_ptr<mlir::Pass> createLayoutPropagationPass();
 } // namespace mydialect
